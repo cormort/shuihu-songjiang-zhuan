@@ -1136,7 +1136,7 @@ export function mountBattleScene(
     ) => {
       const isBow = src.classId === 'archer';
       soundEngine.play(isBow ? 'bow' : 'slash');
-      renderer.spawnEffect(isBow ? 'arrow' : 'slash', src, dst, isBow ? 360 : 280);
+      renderer.spawnEffect(isBow ? 'arrow' : 'slash', src, dst, isBow ? 360 : 420);
       await sleep(isBow ? 320 : 200);
 
       const hitRoll = Math.random() * 100;
