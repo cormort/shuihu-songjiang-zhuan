@@ -35,7 +35,7 @@ const area = (x0: number, y0: number, x1: number, y1: number) =>
   Array.from({ length: (x1 - x0 + 1) * (y1 - y0 + 1) }, (_, i) => ({ x: x0 + (i % (x1 - x0 + 1)), y: y0 + Math.floor(i / (x1 - x0 + 1)) }));
 
 /** The crossbows over Xuande gate sweep one side of the street, then the other: marked one turn, loosed the next. */
-const volleys: BattleTrigger[] = [1, 3, 5, 7, 9, 11, 13].flatMap((turn, i) => {
+const volleys: BattleTrigger[] = [1, 3, 5, 7, 9, 11].flatMap((turn, i) => {
   const tiles = i % 2 ? area(10, 13, 15, 17) : area(5, 13, 10, 17);
   const volley = { type: 'turn_start', once: true, cancelledBy: 't9r_tower', lines: [] } as const;
   return [
@@ -897,40 +897,9 @@ export const STAGES: StageConfig[] = [
           speakerId: 'wuyong',
           speakerName: '吳用',
           title: '智多星',
-          text: '恭喜哥哥！如今水泊梁山兵精糧足，百八星宿將聚。只是日後大計——究竟該豎起「替天行道」大旗待朝廷招安，還是揮師南下直取東京？',
+          text: '恭喜哥哥！如今水泊梁山兵精糧足，百八星宿將聚。只是日後大計——究竟該豎起「替天行道」大旗待朝廷招安，還是揮師南下直取東京，還待眾兄弟同議。',
         },
       ],
-      choice: {
-        prompt: '【終局分歧預告】立於忠義堂前，宋江揮筆寫下梁山大旗：',
-        options: [
-          {
-            label: '「替天行道・忠義招安」（藍線）',
-            sublabel: '藍線 (+25) ｜ 走向「平遼・征方臘」悲壯史詩',
-            alignmentDelta: 25,
-            followUp: [
-              {
-                speakerId: 'songjiang',
-                speakerName: '宋江',
-                title: '及時雨',
-                text: '兄弟們！我們雖暫居水泊，終究懷抱忠義之心。日後必破遼兵、安社稷，留青史美名！',
-              },
-            ],
-          },
-          {
-            label: '「反出大宋・改天換日」（紅線）',
-            sublabel: '紅線 (-25) ｜ 走向「踏破十節度・直搗汴京」霸業線',
-            alignmentDelta: -25,
-            followUp: [
-              {
-                speakerId: 'songjiang',
-                speakerName: '宋江',
-                title: '及時雨',
-                text: '既聚天下英豪，何必向昏君低頭！李逵、林沖、武松聽令，整軍備戰，他日殺入東京！',
-              },
-            ],
-          },
-        ],
-      },
     },
     goldReward: 800,
     rewardEquipmentId: 'acc_tianshu',

@@ -27,8 +27,10 @@ class SoundEngine {
   private bgmEnabled = true;
   private music: HTMLAudioElement | null = null;
   private bgmMode: BgmName | 'none' = 'none';
+  private noiseBuffer: AudioBuffer | null = null;
+  private musicPendingPlay = false;
 
-  private ensureContext(): AudioContext | null {
+  private ensureContext(syncBgm = false): AudioContext | null {
     if (this.muted) return null;
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -51,20 +53,33 @@ class SoundEngine {
 
       this.music = new Audio();
       this.music.loop = true;
+      this.music.addEventListener('error', () => {
+        if (this.music) delete this.music.dataset.piece;
+      });
       this.ctx.createMediaElementSource(this.music).connect(this.musicBus);
-      // Quiet while the player is in another app or tab
-      document.addEventListener('visibilitychange', () => this.syncMusic());
+      // Quiet while the player is in another app or tab, and resume AudioContext on return
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && this.ctx && this.ctx.state !== 'running' && !this.muted) {
+          this.ctx.resume().then(() => this.syncMusic()).catch(() => {});
+        } else {
+          this.syncMusic();
+        }
+      });
     }
     // A tablet reports 'interrupted' after the app was in the background
     if (this.ctx.state !== 'running') {
-      void this.ctx.resume();
+      this.ctx.resume().then(() => {
+        if (this.musicPendingPlay) this.syncMusic();
+      }).catch(() => {});
     }
-    this.syncMusic(); // the first tap is what allows music to start
+    if (syncBgm || this.musicPendingPlay) this.syncMusic();
     return this.ctx;
   }
 
   unlock() {
-    this.ensureContext();
+    if (this.muted) return;
+    if (this.ctx && this.ctx.state === 'running' && !this.musicPendingPlay) return;
+    this.ensureContext(true);
   }
 
   isMuted(): boolean {
@@ -76,17 +91,40 @@ class SoundEngine {
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(this.muted ? 0 : 0.55, this.ctx.currentTime, 0.02);
     }
+    if (!this.muted && this.bgmMode !== 'none') {
+      this.ensureContext(true);
+    } else {
+      this.syncMusic();
+    }
     return this.muted;
   }
 
   toggleBgm(): boolean {
     this.bgmEnabled = !this.bgmEnabled;
-    this.syncMusic();
+    if (this.bgmEnabled && this.bgmMode !== 'none') {
+      this.ensureContext(true);
+    } else {
+      this.syncMusic();
+    }
     return this.bgmEnabled;
   }
 
   isBgmEnabled(): boolean {
     return this.bgmEnabled;
+  }
+
+  private getNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    if (this.noiseBuffer && this.noiseBuffer.sampleRate === ctx.sampleRate) {
+      return this.noiseBuffer;
+    }
+    const bufSize = ctx.sampleRate; // 1 second reusable white noise buffer
+    const buffer = ctx.createBuffer(1, bufSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufSize; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+    this.noiseBuffer = buffer;
+    return buffer;
   }
 
   private playTone(
@@ -123,12 +161,9 @@ class SoundEngine {
     const ctx = this.ensureContext();
     if (!ctx || !this.sfxBus) return;
     const now = ctx.currentTime + delay;
-    const bufSize = Math.floor(ctx.sampleRate * duration);
-    const buffer = ctx.createBuffer(1, bufSize, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufSize; i++) {
-      data[i] = Math.random() * 2 - 1;
-    }
+    const buffer = this.getNoiseBuffer(ctx);
+    const maxOffset = Math.max(0, buffer.duration - duration);
+    const offset = Math.random() * maxOffset;
 
     const src = ctx.createBufferSource();
     src.buffer = buffer;
@@ -143,7 +178,7 @@ class SoundEngine {
     src.connect(filter);
     filter.connect(gain);
     gain.connect(this.sfxBus);
-    src.start(now);
+    src.start(now, offset, duration + 0.02);
   }
 
   play(sfx: SfxName) {
@@ -216,9 +251,18 @@ class SoundEngine {
   }
 
   startBgm(mode: BgmName | 'none') {
+    const wasNone = this.bgmMode === 'none';
     this.bgmMode = mode;
-    if (mode === 'none') this.syncMusic();
-    else this.ensureContext();
+    if (mode === 'none') {
+      this.musicPendingPlay = false;
+      this.syncMusic();
+      if (this.music) this.music.currentTime = 0;
+    } else {
+      if (wasNone && this.music && this.music.dataset.piece === mode) {
+        this.music.currentTime = 0;
+      }
+      this.ensureContext(true);
+    }
   }
 
   /** Plays the chosen piece, or stays silent; safe to call at any time. */
@@ -226,18 +270,33 @@ class SoundEngine {
     const music = this.music;
     if (!music) return;
     if (this.bgmMode === 'none' || !this.bgmEnabled || this.muted || document.hidden) {
+      this.musicPendingPlay = false;
       music.pause();
       return;
     }
     if (music.dataset.piece !== this.bgmMode) {
       music.dataset.piece = this.bgmMode;
       music.src = `./assets/music/${this.bgmMode}.m4a`;
+      music.currentTime = 0;
     }
-    if (music.paused) music.play().catch(() => {}); // refused before the first tap; the next sound asks again
+    if (music.paused) {
+      this.musicPendingPlay = true;
+      music
+        .play()
+        .then(() => {
+          this.musicPendingPlay = false;
+        })
+        .catch(() => {
+          // Refused before first user gesture; unlock() will retry on next gesture.
+        });
+    }
   }
 }
 
 export const soundEngine = new SoundEngine();
 
-// Browsers, tablets above all, only let sound begin inside a tap
-document.addEventListener('click', () => soundEngine.unlock());
+// Browsers, tablets above all, only let sound begin inside a user gesture
+const unlockOnGesture = () => soundEngine.unlock();
+document.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+document.addEventListener('click', unlockOnGesture); // a finger going down does not count as a gesture yet; the tap does
+document.addEventListener('keydown', unlockOnGesture, { passive: true });

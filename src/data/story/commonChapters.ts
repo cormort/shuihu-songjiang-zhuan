@@ -595,7 +595,7 @@ export const COMMON_CHAPTERS: StoryChapter[] = [
       '小旋風柴進於高唐州遭高俅堂弟高廉陷害下獄，宋江起兵救援卻受挫於妖術黑霧。戴宗千里請回公孫勝，得羅真人八句天命箴言並破高廉！高俅震怒，遣雙鞭呼延灼率連環甲馬壓境，吳用智賺金槍手徐寧以鉤鐮槍大破鐵騎，收服五虎將秦明、呼延灼與眾豪傑！',
     linkedStageId: 'stage_4_lianhuan',
     unlockHeroes: ['chaijin', 'qinming', 'xuning', 'huyanzhuo', 'yangzhi', 'shijin'],
-    rewardEquipmentIds: ['w_hook_spear', 'a_phoenix_armor'],
+    // w_hook_spear and a_phoenix_armor already join with xuning's default gear
     goldReward: 750,
     scenes: [
       {
@@ -785,7 +785,7 @@ export const COMMON_CHAPTERS: StoryChapter[] = [
       '曾頭市教頭史文恭奪馬辱山，托塔天王晁蓋親征卻不幸中刻名毒箭身亡，留下「誰擒史文恭便做梁山泊主」的遺命。梁山為雪深仇，智賺天下第一武勇玉麒麟盧俊義、收服浪子燕青與大刀關勝，神醫安道全救主，最終盧俊義於曾頭市生擒史文恭，梁山迎來真正的王者交替！',
     linkedStageId: 'stage_5_zengtou',
     unlockHeroes: ['lujunyi', 'yanqing', 'guansheng', 'andaoquan'],
-    rewardEquipmentIds: ['w_qilin_spear', 'w_green_dragon', 'acc_yushizi'],
+    // w_qilin_spear, w_green_dragon and acc_yushizi already join with lujunyi / guansheng's default gear
     goldReward: 900,
     scenes: [
       {

@@ -1,28 +1,6 @@
 import * as THREE from 'three';
 
-/** Deterministic 0..1 noise so maps and textures look the same on every load. */
-export function hash2d(x: number, y: number): number {
-  let n = x * 374761393 + y * 668265263;
-  n = (n ^ (n >> 13)) * 1274126177;
-  return ((n ^ (n >> 16)) >>> 0) / 4294967295;
-}
-
-function clampColor(v: number): number {
-  return Math.max(0, Math.min(255, Math.round(v)));
-}
-
-export function parseColor(color: string): number[] {
-  if (color.startsWith('rgb')) return color.match(/\d+/g)!.map(Number);
-  const h = color.replace('#', '');
-  const num = parseInt(h.length === 3 ? h.split('').map((c) => c + c).join('') : h, 16);
-  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
-}
-
-/** Lightens (positive delta) or darkens (negative delta) a hex or `rgb()` colour, so calls can be nested. */
-export function shade(color: string, delta: number): string {
-  const [r, g, b] = parseColor(color);
-  return `rgb(${clampColor(r + delta)},${clampColor(g + delta)},${clampColor(b + delta)})`;
-}
+export { hash2d, parseColor, shade } from './colorUtils';
 
 /** Creates a mesh, positions it and adds it to the parent. `shadow`: c = casts, r = receives. */
 export function addMesh(
@@ -40,13 +18,25 @@ export function addMesh(
   return mesh;
 }
 
-/** Frees GPU geometry, materials and shadow maps below `root`. Cached textures are left alone. */
+/** Frees GPU geometry, materials and lights below `root`, deduplicating shared resources. */
 export function disposeTree(root: THREE.Object3D) {
+  const geos = new Set<THREE.BufferGeometry>();
+  const mats = new Set<THREE.Material>();
   root.traverse((obj) => {
     if (obj instanceof THREE.Light) obj.dispose();
-    if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) {
-      obj.geometry.dispose();
-      for (const mat of [obj.material].flat()) mat.dispose();
+    if (
+      obj instanceof THREE.Mesh ||
+      obj instanceof THREE.Line ||
+      obj instanceof THREE.Points ||
+      obj instanceof THREE.Sprite
+    ) {
+      if (obj.geometry) geos.add(obj.geometry);
+      const list = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of list) {
+        if (m) mats.add(m);
+      }
     }
   });
+  for (const g of geos) g.dispose();
+  for (const m of mats) m.dispose();
 }

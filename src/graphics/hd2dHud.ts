@@ -1,5 +1,5 @@
 import { BattleUnit, StatusEffect } from '../types/game';
-import { FloatingText } from './battleCanvas';
+import { FloatingText } from './renderTypes';
 
 export interface ScreenPoint {
   sx: number;
@@ -21,8 +21,9 @@ const STATUS_BADGE: Record<StatusEffect, { text: string; color: string }> = {
 export function drawUnitHud(ctx: CanvasRenderingContext2D, unit: BattleUnit, { sx, sy }: ScreenPoint) {
   const bx = Math.round(sx - BAR_W / 2);
   const by = Math.round(sy + 5);
-  const hpRatio = Math.max(0, Math.min(1, unit.hp / unit.maxHp));
+  const hpRatio = unit.maxHp > 0 ? Math.max(0, Math.min(1, unit.hp / unit.maxHp)) : 0;
 
+  ctx.save();
   ctx.fillStyle = 'rgba(14, 10, 8, 0.9)';
   ctx.fillRect(bx - 1, by - 1, BAR_W + 2, BAR_H + 2);
   ctx.fillStyle = '#3b1c1c';
@@ -45,12 +46,15 @@ export function drawUnitHud(ctx: CanvasRenderingContext2D, unit: BattleUnit, { s
 
   if (unit.disguised || unit.statuses.length > 0) {
     const badge = unit.disguised ? { text: '臥', color: '#6f42c1' } : STATUS_BADGE[unit.statuses[0].type];
-    ctx.fillStyle = badge.color;
-    ctx.fillRect(bx + BAR_W + 3, by - 6, 13, 13);
-    ctx.fillStyle = '#fff';
-    ctx.font = 'bold 9px sans-serif';
-    ctx.fillText(badge.text, bx + BAR_W + 9.5, by + 3.5);
+    if (badge) {
+      ctx.fillStyle = badge.color;
+      ctx.fillRect(bx + BAR_W + 3, by - 6, 13, 13);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 9px sans-serif';
+      ctx.fillText(badge.text, bx + BAR_W + 9.5, by + 3.5);
+    }
   }
+  ctx.restore();
 }
 
 /** Damage / status text that rises and fades. `t` is 0..1 progress. */

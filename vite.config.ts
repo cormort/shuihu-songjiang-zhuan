@@ -6,4 +6,15 @@ export default defineConfig({
     port: 5178,
     host: '127.0.0.1',
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/three')) {
+            return 'vendor-three';
+          }
+        },
+      },
+    },
+  },
 });

@@ -96,6 +96,7 @@ export const RED_CHAPTERS: StoryChapter[] = [
               sublabel: '紅線・義師改革傾向（忠義值 +8，開啟【紅線正統結局・清君側開新朝】傾向）',
               alignmentDelta: 8,
               setFlag: 'red_benevolent_march',
+              clearFlags: ['red_iron_dominion'],
               followUp: [
                 {
                   speakerId: 'songjiang',
@@ -116,6 +117,7 @@ export const RED_CHAPTERS: StoryChapter[] = [
               sublabel: '紅線・鐵血霸主傾向（反心值 +12，開啟【紅線霸主結局・水滸天王定九州】傾向）',
               alignmentDelta: -12,
               setFlag: 'red_iron_dominion',
+              clearFlags: ['red_benevolent_march'],
               followUp: [
                 {
                   speakerId: 'songjiang',
@@ -312,6 +314,7 @@ export const RED_CHAPTERS: StoryChapter[] = [
               sublabel: '邁向【紅線正統結局・替天行道開新朝】（重義止戈・不貪帝位）',
               alignmentDelta: 10,
               setFlag: 'final_red_reform',
+              clearFlags: ['final_red_emperor'],
               followUp: [
                 {
                   speakerId: 'songjiang',
@@ -332,6 +335,7 @@ export const RED_CHAPTERS: StoryChapter[] = [
               sublabel: '邁向【紅線霸主結局・水滸天王定九州】（鐵血開國・北滅遼金絕靖康之恥！）',
               alignmentDelta: -15,
               setFlag: 'final_red_emperor',
+              clearFlags: ['final_red_reform'],
               followUp: [
                 {
                   speakerId: 'songjiang',

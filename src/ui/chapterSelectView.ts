@@ -60,7 +60,7 @@ export function renderChapterSelectView(
               .map(
                 (h) => `
               <span class="chapter-hero-tag" title="${h.starTitle}・${h.nickname} ${h.name}">
-                <img class="pixel-img" src="${getHeroPortraitDataUrl(h.id)}" alt="${h.name}" />
+                <img class="pixel-img" loading="lazy" src="${getHeroPortraitDataUrl(h.id)}" alt="${h.name}" />
                 ${h.name}
               </span>`,
               )
@@ -108,7 +108,7 @@ export function renderChapterSelectView(
           <div style="font-size:12.5px;color:#b8a68a">完整收錄【序章＋共通六回】→【重陽菊花會總分歧】→【藍線平遼征方臘／紅線覆高俅搗東京】→【四大終局】</div>
         </div>
         <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-          <div class="alignment-widget" style="width:240px">
+          <div class="alignment-widget">
             <div class="alignment-labels">
               <span style="color:#f0766c">紅線造反</span>
               <span style="color:#ffd87a">${align.title} (${campaign.alignment})</span>

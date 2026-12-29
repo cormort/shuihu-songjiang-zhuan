@@ -35,6 +35,12 @@ export function resolveEndingForCampaign(
   if (campaign.storyFlags['final_red_reform']) {
     return ENDING_MAP['ending_red_reform'];
   }
+  if (campaign.storyFlags['red_iron_dominion'] && !campaign.storyFlags['red_benevolent_march']) {
+    return ENDING_MAP['ending_red_emperor'];
+  }
+  if (campaign.storyFlags['red_benevolent_march'] && !campaign.storyFlags['red_iron_dominion']) {
+    return ENDING_MAP['ending_red_reform'];
+  }
   return campaign.alignment <= 32
     ? ENDING_MAP['ending_red_emperor']
     : ENDING_MAP['ending_red_reform'];

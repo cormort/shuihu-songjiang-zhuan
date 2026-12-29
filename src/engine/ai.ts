@@ -59,6 +59,11 @@ export function decideUnitAI(
     return { moveTo: { x: unit.x, y: unit.y }, action: { type: 'wait' } };
   }
 
+  const enemyByCell = new Map<number, BattleUnit>();
+  for (const e of enemies) enemyByCell.set(e.y * width + e.x, e);
+  const allyByCell = new Map<number, BattleUnit>();
+  for (const a of allies) allyByCell.set(a.y * width + a.x, a);
+
   // Under orders to be somewhere: go round whoever is in the way if possible, else up to them
   if (unit.goal && manhattan(unit, unit.goal) > (unit.isBoss || unit.fleeing ? 0 : 2)) {
     const goalKey = `${unit.goal.x},${unit.goal.y}`;
@@ -69,7 +74,8 @@ export function decideUnitAI(
     const ghost = { ...unit, ...moveTo };
     const damage = (e: BattleUnit) => calculateAttackForecast(ghost, e, grid).attackerDamage;
     const [target] = getAttackableTiles(moveTo.x, moveTo.y, cls.attackPattern, width, height)
-      .flatMap((t) => enemies.filter((e) => e.x === t.x && e.y === t.y))
+      .map((t) => enemyByCell.get(t.y * width + t.x))
+      .filter((e): e is BattleUnit => Boolean(e))
       .sort((a, b) => damage(b) - damage(a));
     return { moveTo, action: target ? { type: 'attack', targetUid: target.uid } : { type: 'wait' } };
   }
@@ -95,7 +101,7 @@ export function decideUnitAI(
     // 1. Evaluate physical attacks
     const atkTiles = getAttackableTiles(pos.x, pos.y, cls.attackPattern, width, height);
     for (const t of atkTiles) {
-      const target = enemies.find((e) => e.x === t.x && e.y === t.y);
+      const target = enemyByCell.get(t.y * width + t.x);
       if (!target) continue;
       const fc = calculateAttackForecast(ghostUnit, target, grid);
       const totalDmg = fc.attackerDamage * (fc.attackerDouble ? 1.85 : 1);
@@ -120,9 +126,10 @@ export function decideUnitAI(
         skill.targetFaction === 'ally',
       );
       for (const t of rangeTiles) {
+        const cellKey = t.y * width + t.x;
         if (skill.targetFaction === 'ally' && skill.effectType === 'heal') {
-          const ally = allies.find((a) => a.x === t.x && a.y === t.y && a.hp < a.maxHp * 0.65);
-          if (!ally) continue;
+          const ally = allyByCell.get(cellKey);
+          if (!ally || ally.hp >= ally.maxHp * 0.65) continue;
           const fc = calculateStrategyForecast(ghostUnit, skill, ally, grid, weather);
           if (!fc.terrainAllowed) continue;
           const urgency = (1 - ally.hp / ally.maxHp) * 110;
@@ -135,7 +142,7 @@ export function decideUnitAI(
             };
           }
         } else if (skill.targetFaction === 'enemy') {
-          const target = enemies.find((e) => e.x === t.x && e.y === t.y);
+          const target = enemyByCell.get(cellKey);
           if (!target) continue;
           const fc = calculateStrategyForecast(ghostUnit, skill, target, grid, weather);
           if (!fc.terrainAllowed) continue;

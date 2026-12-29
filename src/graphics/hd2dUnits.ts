@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 import { BattleUnit, HeroTemplate } from '../types/game';
 import { HERO_MAP } from '../data/heroes';
-import { cachedTexture, makeCanvas, toTex } from './hd2dAssets';
-import { parseColor, shade } from './hd2dUtils';
+import { cachedTexture, getTextureGeneration, makeCanvas, toTex } from './hd2dAssets';
+import { parseColor, shade } from './colorUtils';
 
 type Palette = HeroTemplate['portraitPalette'];
 type Ctx = CanvasRenderingContext2D;
@@ -482,77 +482,103 @@ export function getUnitPlaneSize(unit: BattleUnit): [number, number] {
   return [size, size];
 }
 
-function paintedTexture(heroId: string, frame: 0 | 1, flipX: boolean): THREE.CanvasTexture {
+function renderProceduralUnit(unit: BattleUnit, frame: 0 | 1): HTMLCanvasElement {
+  const isEnemy = unit.faction === 'enemy';
+  const caped = unit.classId === 'leader' || Boolean(unit.isBoss) || CAPED_HEROES.has(unit.heroId);
+  const pal = HERO_MAP[unit.heroId]?.portraitPalette ?? fallbackPalette(unit);
+  const [canvas, ctx] = makeCanvas(W, H);
+  const robed = ['leader', 'strategist', 'taoist'].includes(unit.classId) || pal.headgear === 'official';
+  const armored = !robed && ['helmet', 'feather', 'liao_helm', 'woman'].includes(pal.headgear);
+
+  const coat = isEnemy ? '#6b4630' : '#8a5a38';
+  let eyes: DOMPoint[] = [];
+  const drop = frame * 2; // one final pixel of breathing
+  const cape = () => caped && drawBody(ctx, () => drawCape(ctx, pal.accent, frame * 2));
+
+  if (unit.classId === 'cavalry') {
+    drawHorse(ctx, coat, pal, frame);
+    ctx.save();
+    ctx.translate(6, 1 + drop);
+    ctx.scale(0.86, 0.86);
+    cape();
+    form(ctx, 'M40 90 Q38 104 44 114 L54 114 Q58 102 58 90 Z', shade(pal.primary, -20), 36, 60);
+    form(ctx, 'M43 111 L42 124 L58 124 Q58 119 54 118 L54 111 Z', '#3a2c26', 40, 58, 14);
+    eyes = drawUpperBody(ctx, unit, pal, true, false);
+    ctx.restore();
+  } else {
+    ctx.translate(0, drop);
+    cape();
+    ctx.translate(0, -drop);
+    drawBody(ctx, () => drawLowerBody(ctx, pal, robed));
+    ctx.translate(0, drop);
+    eyes = drawUpperBody(ctx, unit, pal, armored, robed);
+  }
+  return pixelate(canvas, eyes, pal, coat);
+}
+
+function paintedTexture(unit: BattleUnit, frame: 0 | 1): THREE.CanvasTexture {
+  const gen = getTextureGeneration();
   const [canvas, ctx] = makeCanvas(SPRITE_PX, SPRITE_PX);
   const tex = toTex(canvas, false);
-  let img = spriteImages.get(heroId);
+  let img = spriteImages.get(unit.heroId);
   if (!img) {
     img = new Image();
-    img.src = `./assets/sprites/${heroId}.webp`;
-    spriteImages.set(heroId, img);
+    img.src = `./assets/sprites/${unit.heroId}.webp`;
+    spriteImages.set(unit.heroId, img);
   }
   const source = img;
   const paint = () => {
-    if (flipX) {
-      ctx.translate(SPRITE_PX, 0);
-      ctx.scale(-1, 1);
+    if (getTextureGeneration() !== gen || canvas.width === 0) return;
+    if (source.naturalWidth <= 0 || source.naturalHeight <= 0) {
+      paintFallback();
+      return;
     }
     // Breathing: everything above the shins sinks a little, the feet stay planted
-    const shins = SPRITE_PX - 64;
+    const srcW = source.naturalWidth;
+    const srcH = source.naturalHeight;
+    const shinsSrc = Math.round(srcH * ((SPRITE_PX - 64) / SPRITE_PX));
+    const shinsDst = SPRITE_PX - 64;
     const sink = frame * 4;
-    ctx.drawImage(source, 0, shins, SPRITE_PX, 64, 0, shins, SPRITE_PX, 64);
-    ctx.drawImage(source, 0, 0, SPRITE_PX, shins - sink, 0, sink, SPRITE_PX, shins - sink);
+    const sinkSrc = Math.round((sink / SPRITE_PX) * srcH);
+    ctx.clearRect(0, 0, SPRITE_PX, SPRITE_PX);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(source, 0, shinsSrc, srcW, srcH - shinsSrc, 0, shinsDst, SPRITE_PX, 64);
+    ctx.drawImage(source, 0, 0, srcW, shinsSrc - sinkSrc, 0, sink, SPRITE_PX, shinsDst - sink);
     tex.needsUpdate = true;
   };
-  if (source.complete) paint();
-  else source.addEventListener('load', paint, { once: true });
+  const paintFallback = () => {
+    if (getTextureGeneration() !== gen || canvas.width === 0) return;
+    spriteImages.delete(unit.heroId);
+    const fallback = renderProceduralUnit(unit, frame);
+    ctx.clearRect(0, 0, SPRITE_PX, SPRITE_PX);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(fallback, 0, 0, SPRITE_PX, SPRITE_PX);
+    tex.needsUpdate = true;
+  };
+  if (source.complete) {
+    if (source.naturalWidth > 0) paint();
+    else paintFallback();
+  } else {
+    source.addEventListener('load', paint, { once: true });
+    source.addEventListener('error', paintFallback, { once: true });
+  }
   return tex;
 }
 
 const CAPED_HEROES = new Set(['linchong', 'wusong', 'gongsunsheng']);
 
-/** Battle sprite: the painted one if the hero has it, otherwise 48x64 pixel art drawn in code. Frame 1 is the "breathing" half of the idle loop. */
-export function getHD2DUnitTexture(unit: BattleUnit, frame: 0 | 1, flipX = false): THREE.CanvasTexture {
+/**
+ * Battle sprite: the painted one if the hero has it, otherwise 48x64 pixel art drawn in code.
+ * Frame 1 is the "breathing" half of the idle loop. Horizontal facing is flipped on the mesh scale
+ * rather than duplicating 512x512 textures per direction.
+ */
+export function getHD2DUnitTexture(unit: BattleUnit, frame: 0 | 1): THREE.CanvasTexture {
   if (PAINTED_SPRITES.has(unit.heroId)) {
-    return cachedTexture(['sprite', unit.heroId, frame, flipX].join('_'), () => paintedTexture(unit.heroId, frame, flipX));
+    return cachedTexture(`sprite_${unit.heroId}_${frame}`, () => paintedTexture(unit, frame));
   }
   const isEnemy = unit.faction === 'enemy';
   const caped = unit.classId === 'leader' || Boolean(unit.isBoss) || CAPED_HEROES.has(unit.heroId);
-  const key = ['unit', unit.heroId, unit.classId, isEnemy, caped, frame, flipX].join('_');
+  const key = ['unit', unit.heroId, unit.classId, isEnemy, caped, frame].join('_');
 
-  return cachedTexture(key, () => {
-    const pal = HERO_MAP[unit.heroId]?.portraitPalette ?? fallbackPalette(unit);
-    const [canvas, ctx] = makeCanvas(W, H);
-    if (flipX) {
-      ctx.translate(W, 0);
-      ctx.scale(-1, 1);
-    }
-    const robed = ['leader', 'strategist', 'taoist'].includes(unit.classId) || pal.headgear === 'official';
-    const armored = !robed && ['helmet', 'feather', 'liao_helm', 'woman'].includes(pal.headgear);
-
-    const coat = isEnemy ? '#6b4630' : '#8a5a38';
-    let eyes: DOMPoint[] = [];
-    const drop = frame * 2; // one final pixel of breathing
-    const cape = () => caped && drawBody(ctx, () => drawCape(ctx, pal.accent, frame * 2));
-
-    if (unit.classId === 'cavalry') {
-      drawHorse(ctx, coat, pal, frame);
-      ctx.save();
-      ctx.translate(6, 1 + drop);
-      ctx.scale(0.86, 0.86);
-      cape();
-      form(ctx, 'M40 90 Q38 104 44 114 L54 114 Q58 102 58 90 Z', shade(pal.primary, -20), 36, 60);
-      form(ctx, 'M43 111 L42 124 L58 124 Q58 119 54 118 L54 111 Z', '#3a2c26', 40, 58, 14);
-      eyes = drawUpperBody(ctx, unit, pal, true, false);
-      ctx.restore();
-    } else {
-      ctx.translate(0, drop);
-      cape();
-      ctx.translate(0, -drop);
-      drawBody(ctx, () => drawLowerBody(ctx, pal, robed));
-      ctx.translate(0, drop);
-      eyes = drawUpperBody(ctx, unit, pal, armored, robed);
-    }
-    return toTex(pixelate(canvas, eyes, pal, coat));
-  });
+  return cachedTexture(key, () => toTex(renderProceduralUnit(unit, frame)));
 }

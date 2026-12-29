@@ -68,7 +68,7 @@ export const EQUIPMENT_LIST: EquipmentTemplate[] = [
     defPerLv: 0,
     spiritPerLv: 0,
     special: 'crit_boost',
-    allowedClasses: ['archer'],
+    allowedClasses: ['archer', 'hero'],
     description: '小李廣花榮寶弓，拉滿弦可穿楊柳葉，暴擊率大幅提升。',
   },
   {

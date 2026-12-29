@@ -26,31 +26,40 @@ export function renderCampView(
     onOpenCodex?: () => void;
     onBackToTitle: () => void;
   },
-) {
+): () => void {
   soundEngine.startBgm('camp');
 
   // Initialize deployment with required heroes + fill up to maxDeploy
   const deployedIds = new Set<string>(stage.requiredHeroes);
   const roster = campaign.roster.filter((r) => !stage.fallen?.includes(r.heroId));
-  for (const r of [...roster].sort((a, b) => Number(stage.deployFirst?.includes(b.heroId) ?? 0) - Number(stage.deployFirst?.includes(a.heroId) ?? 0))) {
+  for (const r of [...roster].sort(
+    (a, b) => Number(stage.deployFirst?.includes(b.heroId) ?? 0) - Number(stage.deployFirst?.includes(a.heroId) ?? 0),
+  )) {
     if (deployedIds.size >= stage.maxDeploy) break;
     if (r.heroId === stage.bossHeroId) continue; // joins later in the story, but is the foe here
     deployedIds.add(r.heroId);
   }
 
-  let selectedHeroId = campaign.roster[0]?.heroId ?? 'songjiang';
+  let selectedHeroId = roster[0]?.heroId ?? campaign.roster[0]?.heroId ?? 'songjiang';
   let activeTab: 'hero' | 'shop' | 'intel' = 'hero';
-  let toastMsg = '';
-  let screenEl: Element | null = null;
+  let toastTimer = 0;
+  let toastText = '';
 
   const showToast = (msg: string) => {
-    toastMsg = msg;
-    render();
-    window.setTimeout(() => {
-      // Skip if the player has left this camp screen since.
-      if (toastMsg === msg && screenEl?.isConnected) {
-        toastMsg = '';
-        render();
+    toastText = msg;
+    const toastEl = container.querySelector('#camp-toast');
+    if (toastEl) {
+      toastEl.textContent = msg;
+      (toastEl as HTMLElement).style.display = 'block';
+    }
+    if (toastTimer) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      toastTimer = 0;
+      toastText = '';
+      const el = container.querySelector('#camp-toast');
+      if (el) {
+        el.textContent = '';
+        (el as HTMLElement).style.display = 'none';
       }
     }, 2200);
   };
@@ -125,6 +134,7 @@ export function renderCampView(
     const eligible = campaign.equipmentBag.filter((item) => {
       const tpl = EQUIPMENT_MAP[item.templateId];
       if (!tpl || tpl.slot !== slot) return false;
+      if (item.uid === curUid) return true; // always display currently equipped gear even from legacy saves
       if (tpl.allowedClasses && !tpl.allowedClasses.includes(heroTpl.classId)) return false;
       return true;
     });
@@ -169,7 +179,8 @@ export function renderCampView(
   };
 
   const renderHeroTab = () => {
-    const rh = campaign.roster.find((r) => r.heroId === selectedHeroId) ?? campaign.roster[0];
+    const rh = roster.find((r) => r.heroId === selectedHeroId) ?? roster[0] ?? campaign.roster[0];
+    if (!rh) return '<div style="padding:16px;color:#b8a68a">目前無可出陣好漢。</div>';
     const tpl = HERO_MAP[rh.heroId];
     const cls = UNIT_CLASSES[tpl.classId];
     const preview = makePreviewBattleUnit(rh);
@@ -257,19 +268,27 @@ export function renderCampView(
         <div style="font-size:14px;color:#f0c869;font-weight:700;margin-bottom:8px">軍械庫（武器・甲冑）</div>
         <div class="shop-grid">
           ${shopGear
-            .map(
-              (eq) => `
+            .map((eq) => {
+              const ownedCount = campaign.equipmentBag.filter((b) => b.templateId === eq.id).length;
+              const classNote = eq.allowedClasses
+                ? `限：${eq.allowedClasses.map((c) => UNIT_CLASSES[c].name).join('／')}`
+                : '全兵種通用';
+              return `
             <div class="shop-card">
-              <div style="display:flex;justify-content:space-between">
+              <div style="display:flex;justify-content:space-between;gap:6px">
                 <strong class="rarity-${eq.rarity}">${eq.name}</strong>
                 <span style="font-size:12px;color:#e6c46e">${eq.price} 兩</span>
+              </div>
+              <div style="font-size:11px;color:#8cb8e8;display:flex;justify-content:space-between">
+                <span>${classNote}</span>
+                <span>持有：${ownedCount}</span>
               </div>
               <div style="font-size:12px;color:#b8a68a;flex:1">${eq.description}</div>
               <button class="btn btn-small btn-buy-equip" data-id="${eq.id}" ${campaign.gold < eq.price ? 'disabled' : ''}>
                 購入軍械
               </button>
-            </div>`,
-            )
+            </div>`;
+            })
             .join('')}
         </div>
       </div>
@@ -278,6 +297,7 @@ export function renderCampView(
 
   const renderIntelTab = () => {
     const boss = stage.bossHeroId ? HERO_MAP[stage.bossHeroId] : null;
+    const hasWuYong = roster.some((r) => r.heroId === 'wuyong');
     const duelHints = stage.triggers
       .filter((t) => t.type === 'adjacent_duel' && t.duel)
       .map((t) => `${HERO_MAP[t.duel!.heroAId]?.name ?? ''} VS ${HERO_MAP[t.duel!.heroBId]?.name ?? ''}（${t.duel!.title}）`);
@@ -309,7 +329,7 @@ export function renderCampView(
         }
 
         <div class="equip-slot-card">
-          <div style="font-size:14px;color:#f0c869;font-weight:700;margin-bottom:6px">軍師吳用・單挑與戰術密報</div>
+          <div style="font-size:14px;color:#f0c869;font-weight:700;margin-bottom:6px">${hasWuYong ? '軍師吳用・單挑與戰術密報' : '戰前單挑與戰術密報'}</div>
           <ul style="padding-left:18px;font-size:13px;line-height:1.8;color:#e0d3bc">
             ${
               duelHints.length > 0
@@ -317,7 +337,7 @@ export function renderCampView(
                 : '<li>本戰以穩健推進、利用地形防禦為主。</li>'
             }
             <li>占領【村莊／營寨／城樓】每回合自動回復生命值並獲得高額防禦加成。</li>
-            <li>善用「小李廣花榮」二至三格遠程狙擊，以及「智多星吳用」依天候施放火計破陣！</li>
+            <li>${hasWuYong ? '善用「小李廣花榮」二至三格遠程狙擊，以及「智多星吳用」依天候施放火計破陣！' : '善用「小李廣花榮」二至三格遠程狙擊，並留意樹林與山地防禦加成！'}</li>
           </ul>
         </div>
       </div>
@@ -325,6 +345,9 @@ export function renderCampView(
   };
 
   const render = () => {
+    const prevRosterScroll = container.querySelector('.camp-roster-list')?.scrollTop ?? 0;
+    const prevTabScroll = container.querySelector('.camp-tab-content')?.scrollTop ?? 0;
+
     const align = getAlignmentLabel(campaign.alignment);
     container.innerHTML = `
       <div class="camp-screen">
@@ -359,11 +382,11 @@ export function renderCampView(
                 ? `<button id="btn-camp-story-skip" class="btn btn-gold btn-small">以演義劇情推進</button>`
                 : ''
             }
-            <button id="btn-launch-battle" class="btn btn-primary">列陣出戰！</button>
+            <button id="btn-launch-battle" class="btn btn-primary" ${deployedIds.size === 0 ? 'disabled' : ''}>列陣出戰！</button>
           </div>
         </div>
 
-        ${toastMsg ? `<div style="text-align:center;color:#ffd466;font-size:13px;font-weight:700">${toastMsg}</div>` : ''}
+        <div id="camp-toast" style="display:${toastText ? 'block' : 'none'};text-align:center;color:#ffd466;font-size:13px;font-weight:700">${toastText}</div>
 
         <div class="camp-body">
           <div class="koei-panel camp-roster-panel">
@@ -376,6 +399,7 @@ export function renderCampView(
                   const tpl = HERO_MAP[rh.heroId];
                   const cls = UNIT_CLASSES[tpl.classId];
                   const isReq = stage.requiredHeroes.includes(rh.heroId);
+                  const isBoss = rh.heroId === stage.bossHeroId;
                   const isDep = deployedIds.has(rh.heroId);
                   return `
                     <div class="hero-list-row ${rh.heroId === selectedHeroId ? 'selected' : ''}" data-select-hero="${rh.heroId}">
@@ -384,8 +408,8 @@ export function renderCampView(
                         <div class="hero-row-name">${tpl.name} <span style="font-size:12px;color:#b8a68a">Lv.${rh.level}</span></div>
                         <div class="hero-row-sub">${tpl.nickname}・${cls.name}</div>
                       </div>
-                      <button class="deploy-toggle ${isReq ? 'locked' : isDep ? 'active' : ''}" data-toggle-deploy="${rh.heroId}">
-                        ${rh.heroId === stage.bossHeroId ? '敵將' : isReq ? '必出' : isDep ? '出戰' : '待命'}
+                      <button class="deploy-toggle ${isReq || isBoss ? 'locked' : isDep ? 'active' : ''}" data-toggle-deploy="${rh.heroId}" ${isBoss ? 'disabled' : ''}>
+                        ${isBoss ? '敵將' : isReq ? '必出' : isDep ? '出戰' : '待命'}
                       </button>
                     </div>`;
                 })
@@ -407,7 +431,11 @@ export function renderCampView(
       </div>
     `;
 
-    screenEl = container.firstElementChild;
+    // Restore scroll positions so clicking heroes or buying gear never jumps to the top
+    const nextRosterList = container.querySelector('.camp-roster-list');
+    if (nextRosterList) nextRosterList.scrollTop = prevRosterScroll;
+    const nextTabContent = container.querySelector('.camp-tab-content');
+    if (nextTabContent) nextTabContent.scrollTop = prevTabScroll;
 
     // Bind events
     container.querySelectorAll('[data-select-hero]').forEach((el) => {
@@ -463,6 +491,7 @@ export function renderCampView(
         campaign.consumables[id] = (campaign.consumables[id] ?? 0) + 1;
         soundEngine.play('select');
         saveCampaign(campaign);
+        render();
         showToast(`購入「${item.name}」成功！`);
       });
     });
@@ -476,14 +505,15 @@ export function renderCampView(
         addEquipmentToBag(campaign, id);
         soundEngine.play('select');
         saveCampaign(campaign);
+        render();
         showToast(`購入軍械「${item.name}」，可於武將裝備欄配戴！`);
       });
     });
 
     container.querySelector('#btn-camp-save')?.addEventListener('click', () => {
-      saveCampaign(campaign);
-      soundEngine.play('buff');
-      showToast('戰役進度已儲存至瀏覽器！');
+      const ok = saveCampaign(campaign);
+      soundEngine.play(ok ? 'buff' : 'cancel');
+      showToast(ok ? '戰役進度已儲存至瀏覽器！' : '⚠ 儲存失敗：瀏覽器空間不足或處於無痕模式！');
     });
 
     container.querySelector('#btn-camp-bgm')?.addEventListener('click', () => {
@@ -513,6 +543,7 @@ export function renderCampView(
     });
 
     container.querySelector('#btn-launch-battle')?.addEventListener('click', () => {
+      if (deployedIds.size === 0) return;
       soundEngine.play('duel_gong');
       saveCampaign(campaign);
       // Preserve required heroes order so Song Jiang gets slot 0 (crucial for Stage 2 execution ground!)
@@ -530,4 +561,10 @@ export function renderCampView(
   };
 
   render();
+  return () => {
+    if (toastTimer) {
+      window.clearTimeout(toastTimer);
+      toastTimer = 0;
+    }
+  };
 }

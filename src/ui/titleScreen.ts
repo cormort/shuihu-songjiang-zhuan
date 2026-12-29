@@ -1,6 +1,9 @@
+import { HERO_LIST } from '../data/heroes';
 import { getHeroPortraitDataUrl } from '../graphics/pixelArt';
 import { hasSavedCampaign } from '../engine/storage';
 import { soundEngine } from '../audio/soundEngine';
+
+const NAMED_HERO_COUNT = HERO_LIST.filter((h) => !h.id.startsWith('enemy_')).length;
 
 export function renderTitleScreen(
   container: HTMLElement,
@@ -46,7 +49,7 @@ export function renderTitleScreen(
             ${canContinue ? '繼續征戰（讀檔）' : '尚無存檔'}
           </button>
           <button id="btn-chapters" class="btn btn-gold">全章節劇本（自由鑑賞）</button>
-          <button id="btn-codex" class="btn">水滸人物圖鑑（51位）</button>
+          <button id="btn-codex" class="btn">水滸人物圖鑑（${NAMED_HERO_COUNT}位）</button>
         </div>
 
         <div class="title-features">
@@ -55,7 +58,7 @@ export function renderTitleScreen(
             完整收錄序章至第九回！重陽菊花會決定踏入【藍線・平遼征方臘】或【紅線・覆高俅搗東京】，共含四大結局。
           </div>
           <div class="title-feature-box">
-            <strong>五十一位水滸群雄完整建檔</strong>
+            <strong>${NAMED_HERO_COUNT}位水滸群雄完整建檔</strong>
             梁山二十七位核心星宿、朝廷六賊、大遼兀顏光與江南聖公方臘全數收錄列傳、星號、五維能力與神兵寶物。
           </div>
           <div class="title-feature-box">
@@ -68,6 +71,9 @@ export function renderTitleScreen(
   `;
 
   container.querySelector('#btn-new-game')?.addEventListener('click', () => {
+    if (canContinue && !window.confirm('已有存檔紀錄，開始新征程將會覆蓋目前進度，確定要重新開始嗎？')) {
+      return;
+    }
     soundEngine.play('select');
     callbacks.onNewGame();
   });

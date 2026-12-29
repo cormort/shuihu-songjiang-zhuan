@@ -343,6 +343,7 @@ export interface StoryChoice {
   goldDelta?: number;
   rewardEquipmentId?: string;
   setFlag?: string;
+  clearFlags?: string[];
   forceRoute?: 'blue' | 'red';
   followUp: StoryLine[];
 }

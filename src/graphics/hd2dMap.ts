@@ -1,41 +1,27 @@
 import * as THREE from 'three';
-import { TerrainType, WeatherType } from '../types/game';
-import {
-  getHD2DGrassTuftTexture,
-  getHD2DReedTexture,
-  getHD2DSideMaterialSet,
-  getHD2DTerrainMaterialSet,
-  getHD2DTreeTexture,
-} from './hd2dAssets';
-import {
-  buildHangingLantern,
-  buildScenicSkyAndMountains,
-  buildSongCastleKeep,
-  buildSongFortCamp,
-  buildSongVillageCottage,
-  TorchLightRecord,
-} from './hd2dProps';
-import { createHD2DWaterMaterial } from './hd2dShaders';
-import { addMesh, hash2d } from './hd2dUtils';
+import { WeatherType } from '../types/game';
 
-export interface Particle3D {
-  mesh: THREE.Mesh;
-  vel: THREE.Vector3;
+export interface InstancedParticles {
+  mesh: THREE.InstancedMesh;
+  count: number;
+  positions: Float32Array;
+  velocities: Float32Array;
+  rotZ: number;
+  halfW: number;
+  halfH: number;
 }
 
 export interface Diorama {
   tileHeights: number[][];
-  tilePickMeshes: THREE.Mesh[];
-  torches: TorchLightRecord[];
-  /** Tree materials per forest tile, keyed "x,y". */
-  /** Spikes and signal lanterns: they vanish once the gate opens or the lantern is shot down. */
-  spikes?: Map<string, THREE.Material>;
+  /** Interactive/hidden prop materials per tile, keyed "x,y". */
+  spikes: Map<string, THREE.Material[]>;
+  /** Standing foliage/scenery materials per tile, keyed "x,y", faded when a unit stands behind them. */
   treeMats: Map<string, THREE.Material[]>;
-  particles: Particle3D[];
+  particles: InstancedParticles;
   water: THREE.ShaderMaterial | null;
 }
 
-interface WeatherLook {
+export interface WeatherLook {
   sun: string;
   sunIntensity: number;
   hemiSky: string;
@@ -75,31 +61,7 @@ export const WEATHER_LOOK: Record<WeatherType, WeatherLook> = {
   },
 };
 
-type SideKind = 'earth' | 'rock' | 'stone' | 'wood';
-
-const TERRAIN_SIDE: Record<TerrainType, SideKind> = {
-  water: 'earth',
-  bridge: 'wood',
-  deck: 'wood',
-  ice: 'rock',
-  mist: 'earth',
-  mud: 'earth',
-  cliff: 'earth',
-  plain: 'earth',
-  road: 'earth',
-  forest: 'earth',
-  plaza: 'stone',
-  village: 'earth',
-  fort: 'wood',
-  castle: 'stone',
-  wall: 'stone',
-  barrier: 'wood',
-  mountain: 'rock',
-};
-
-const BLOCK_BOTTOM = -0.56;
-
-export function addLighting(scene: THREE.Scene, look: WeatherLook) {
+export function addLighting(scene: THREE.Scene, look: WeatherLook, mapW: number, mapH: number) {
   scene.fog = new THREE.FogExp2(look.fog, 0.016);
   scene.add(new THREE.HemisphereLight(look.hemiSky, look.hemiGround, 1.45));
 
@@ -108,10 +70,11 @@ export function addLighting(scene: THREE.Scene, look: WeatherLook) {
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
   const cam = sun.shadow.camera;
+  const radius = Math.max(14, Math.hypot(mapW, mapH) * 0.56);
   cam.near = 2;
-  cam.far = 45;
-  cam.left = cam.bottom = -14;
-  cam.right = cam.top = 14;
+  cam.far = Math.max(45, radius * 3.2);
+  cam.left = cam.bottom = -radius;
+  cam.right = cam.top = radius;
   sun.shadow.bias = -0.0007;
   scene.add(sun);
 
@@ -120,205 +83,118 @@ export function addLighting(scene: THREE.Scene, look: WeatherLook) {
   scene.add(rim);
 }
 
-function sideMaterial(kind: SideKind, bumpScale: number, roughness: number) {
-  return new THREE.MeshStandardMaterial({ ...getHD2DSideMaterialSet(kind), bumpScale, roughness });
-}
-
-function cutoutMaterial(map: THREE.Texture, alphaTest: number, roughness: number) {
-  return new THREE.MeshStandardMaterial({ map, alphaTest, side: THREE.DoubleSide, roughness });
-}
-
-/** Makes a forest tile's trees see-through while they would hide a unit. */
+/** Makes a forest tile's trees see-through while they would hide a unit, without alphaTest drift or shader churn. */
 export function fadeTrees(mats: THREE.Material[], faded: boolean) {
   const opacity = faded ? 0.35 : 1;
-  for (const mat of mats) {
+  for (let i = 0; i < mats.length; i++) {
+    const mat = mats[i];
     if (mat.opacity === opacity) continue;
-    mat.transparent = faded || mat.userData.softEdges === true;
-    mat.depthWrite = !faded;
-    mat.alphaTest *= opacity / mat.opacity; // the test runs after opacity is applied
-    mat.opacity = opacity;
-    mat.needsUpdate = true;
-  }
-}
-
-/** Builds sky, lighting, terrain blocks, props, water and ambient particles for one battle map. */
-export function buildDiorama(
-  scene: THREE.Scene,
-  mapGroup: THREE.Group,
-  atmosGroup: THREE.Group,
-  grid: TerrainType[][],
-  weather: WeatherType,
-): Diorama {
-  const look = WEATHER_LOOK[weather];
-  const mapH = grid.length;
-  const mapW = grid[0].length;
-  const tileHeights: number[][] = [];
-  const tilePickMeshes: THREE.Mesh[] = [];
-  const torches: TorchLightRecord[] = [];
-  const treeMats = new Map<string, THREE.MeshStandardMaterial[]>();
-
-  addLighting(scene, look);
-  buildScenicSkyAndMountains(scene, weather);
-
-  const sideMats: Record<SideKind, THREE.MeshStandardMaterial> = {
-    earth: sideMaterial('earth', 0.08, 0.9),
-    rock: sideMaterial('rock', 0.14, 0.86),
-    stone: sideMaterial('stone', 0.11, 0.8),
-    wood: sideMaterial('wood', 0.09, 0.84),
-  };
-
-  // Cliff skirt framing the battlefield
-  addMesh(mapGroup, new THREE.BoxGeometry(mapW + 0.9, 1.15, mapH + 0.9), sideMats.rock, [0, -1.08, 0], 'r');
-
-  const treeGeo = new THREE.PlaneGeometry(1.05, 1.55);
-  const reedGeo = new THREE.PlaneGeometry(0.65, 0.72);
-  const reedMat = cutoutMaterial(getHD2DReedTexture(), 0.45, 0.85);
-  const grassGeo = new THREE.PlaneGeometry(0.46, 0.38);
-  const grassMat = cutoutMaterial(getHD2DGrassTuftTexture(), 0.45, 0.85);
-
-  const isWater = (x: number, y: number) => grid[y]?.[x] === 'water';
-  // Point lights are expensive, so only the first few lantern props get a real one.
-  let lanternCount = 0;
-
-  for (let y = 0; y < mapH; y++) {
-    tileHeights[y] = [];
-    for (let x = 0; x < mapW; x++) {
-      const terrain = grid[y][x];
-      // The ground is flat; only the river bed sits below it
-      const topH = terrain === 'water' ? -0.2 : 0;
-      tileHeights[y][x] = topH;
-      const wx = x - (mapW - 1) / 2;
-      const wz = y - (mapH - 1) / 2;
-
-      const sideMat = sideMats[TERRAIN_SIDE[terrain]];
-      const topMat = new THREE.MeshStandardMaterial({
-        ...getHD2DTerrainMaterialSet(terrain, (x * 7 + y * 13) % 4),
-        bumpScale: terrain === 'road' || terrain === 'mountain' ? 0.12 : 0.06,
-        roughness: terrain === 'plaza' || terrain === 'castle' ? 0.7 : 0.88,
-        metalness: 0.05,
-      });
-      const faces = [sideMat, sideMat, topMat, sideMat, sideMat, sideMat];
-
-      let block: THREE.Mesh;
-      if (terrain === 'bridge') {
-        block = addMesh(mapGroup, new THREE.BoxGeometry(1, 0.16, 0.94), faces, [wx, topH - 0.08, wz], 'cr');
-      } else {
-        const h = topH - BLOCK_BOTTOM;
-        block = addMesh(mapGroup, new THREE.BoxGeometry(1, h, 1), faces, [wx, BLOCK_BOTTOM + h / 2, wz], 'r');
-      }
-      block.userData = { tx: x, ty: y };
-      tilePickMeshes.push(block);
-
-      switch (terrain) {
-        case 'bridge': {
-          // Red lacquer posts with golden finials
-          const postMat = new THREE.MeshStandardMaterial({ color: '#9e2b20', roughness: 0.65 });
-          const finialMat = new THREE.MeshBasicMaterial({ color: '#f2c864' });
-          for (const ox of [-0.42, 0.42]) {
-            for (const oz of [-0.42, 0.42]) {
-              addMesh(mapGroup, new THREE.BoxGeometry(0.09, 0.46, 0.09), postMat, [wx + ox, topH - 0.04, wz + oz], 'c');
-              addMesh(mapGroup, new THREE.BoxGeometry(0.11, 0.06, 0.11), finialMat, [wx + ox, topH + 0.21, wz + oz]);
-            }
-          }
-          break;
-        }
-        case 'forest': {
-          const styles: Array<'pine' | 'pine_dark' | 'maple'> =
-            weather === 'wind' ? ['maple', 'pine', 'pine_dark'] : ['pine', 'pine_dark', 'maple'];
-          const tileMats: THREE.MeshStandardMaterial[] = [];
-          treeMats.set(`${x},${y}`, tileMats);
-          for (let i = 0; i < 2; i++) {
-            const ox = (i === 0 ? -0.22 : 0.22) + (hash2d(x + i * 5, y) - 0.5) * 0.12;
-            const oz = (i === 0 ? -0.18 : 0.2) + (hash2d(x, y + i * 7) - 0.5) * 0.12;
-            const scale = 0.85 + hash2d(x * 3 + i, y * 5) * 0.3;
-            const style = styles[(x + y + i) % 3 === 2 && hash2d(x, y) > 0.65 ? 2 : (x + i) % 2];
-            const mat = cutoutMaterial(getHD2DTreeTexture(style), 0.48, 0.86);
-            tileMats.push(mat);
-            // Two crossed cards look full from any camera angle
-            const tree = new THREE.Group();
-            addMesh(tree, treeGeo, mat, [0, 0, 0], 'cr');
-            addMesh(tree, treeGeo, mat, [0, 0, 0], 'cr').rotation.y = Math.PI / 2;
-            tree.scale.setScalar(scale);
-            tree.rotation.y = hash2d(x + i, y) * Math.PI;
-            tree.position.set(wx + ox, topH + (1.55 * scale) / 2 - 0.08, wz + oz);
-            mapGroup.add(tree);
-          }
-          break;
-        }
-        case 'plain': {
-          const nx = hash2d(x, y) - 0.5;
-          const nz = hash2d(y, x) - 0.5;
-          if (isWater(x, y - 1) || isWater(x, y + 1) || isWater(x - 1, y) || isWater(x + 1, y)) {
-            addMesh(mapGroup, reedGeo, reedMat, [wx + nx * 0.35, topH + 0.34, wz + nz * 0.35]);
-          } else if (hash2d(x * 11, y * 17) > 0.62) {
-            addMesh(mapGroup, grassGeo, grassMat, [wx + nx * 0.42, topH + 0.18, wz + nz * 0.42]);
-          }
-          break;
-        }
-        case 'road':
-          if (hash2d(x * 19, y * 23) > 0.91 && lanternCount < 6) {
-            buildHangingLantern(mapGroup, wx + 0.38, topH, wz - 0.38, torches, true);
-            lanternCount += 1;
-          }
-          break;
-        case 'village':
-          buildSongVillageCottage(mapGroup, wx, topH, wz, torches, lanternCount++ < 7);
-          break;
-        case 'fort':
-          buildSongFortCamp(mapGroup, wx, topH, wz, torches, lanternCount++ < 7);
-          break;
-        case 'castle':
-          buildSongCastleKeep(mapGroup, wx, topH, wz, torches, lanternCount++ < 8);
-          break;
-        case 'wall':
-          for (const ox of [-0.3, 0.3]) {
-            addMesh(mapGroup, new THREE.BoxGeometry(0.28, 0.22, 0.24), sideMats.stone, [wx + ox, topH + 0.11, wz - 0.32], 'c');
-          }
-          break;
-        case 'mountain': {
-          const peak = addMesh(mapGroup, new THREE.DodecahedronGeometry(0.42, 0), sideMats.rock, [wx, topH + 0.14, wz], 'cr');
-          peak.scale.set(1.1, 0.68, 1);
-          peak.rotation.y = hash2d(x, y) * 3;
-          break;
-        }
-      }
+    if (mat.userData.baseAlphaTest === undefined) {
+      mat.userData.baseAlphaTest = mat.alphaTest;
     }
+    const nextTransparent = faded || mat.userData.softEdges === true;
+    const transparentChanged = mat.transparent !== nextTransparent;
+    mat.transparent = nextTransparent;
+    mat.depthWrite = !faded;
+    mat.alphaTest = (mat.userData.baseAlphaTest as number) * opacity;
+    mat.opacity = opacity;
+    if (transparentChanged) mat.needsUpdate = true;
   }
-
-  let water: THREE.ShaderMaterial | null = null;
-  if (grid.some((row) => row.includes('water'))) {
-    water = createHD2DWaterMaterial(look.waterGlint);
-    addMesh(mapGroup, new THREE.PlaneGeometry(mapW - 0.06, mapH - 0.06), water, [0, -0.14, 0]).rotation.x = -Math.PI / 2;
-  }
-
-  const particles = buildParticles(atmosGroup, weather, mapW, mapH);
-  return { tileHeights, tilePickMeshes, torches, treeMats, particles, water };
 }
 
-export function buildParticles(parent: THREE.Group, weather: WeatherType, mapW: number, mapH: number): Particle3D[] {
+const _dummy = new THREE.Object3D();
+
+/** Single-draw-call instanced weather particles (rain / snow / wind / dust motes). */
+export function buildParticles(
+  parent: THREE.Group,
+  weather: WeatherType,
+  mapW: number,
+  mapH: number,
+): InstancedParticles {
   const isRain = weather === 'rain';
+  const count = isRain ? 75 : weather === 'snow' ? 150 : 54;
   const geo = isRain ? new THREE.BoxGeometry(0.025, 0.36, 0.025) : new THREE.PlaneGeometry(0.085, 0.085);
   const mat = new THREE.MeshBasicMaterial({
     color: WEATHER_LOOK[weather].particle,
     transparent: true,
     opacity: isRain ? 0.55 : 0.82,
     side: THREE.DoubleSide,
+    depthWrite: false,
   });
 
-  return Array.from({ length: isRain ? 75 : weather === 'snow' ? 150 : 54 }, () => {
-    const mesh = addMesh(parent, geo, mat, [
-      (Math.random() - 0.5) * (mapW + 3),
-      0.3 + Math.random() * 4.5,
-      (Math.random() - 0.5) * (mapH + 3),
-    ]);
-    if (isRain) mesh.rotation.z = 0.22;
-    const vel = isRain
-      ? new THREE.Vector3(-0.04, -0.22, 0.02)
-      : weather === 'snow'
-        ? new THREE.Vector3(-0.012 - Math.random() * 0.01, -0.02 - Math.random() * 0.015, 0.004)
-      : weather === 'wind'
-        ? new THREE.Vector3(0.035 + Math.random() * 0.02, -0.008, 0.01)
-        : new THREE.Vector3(0.004, 0.004 + Math.random() * 0.004, 0.003);
-    return { mesh, vel };
-  });
+  const mesh = new THREE.InstancedMesh(geo, mat, count);
+  mesh.frustumCulled = false;
+  const positions = new Float32Array(count * 3);
+  const velocities = new Float32Array(count * 3);
+  const rotZ = isRain ? 0.22 : 0;
+
+  for (let i = 0; i < count; i++) {
+    const i3 = i * 3;
+    const px = (Math.random() - 0.5) * (mapW + 3);
+    const py = 0.3 + Math.random() * 4.5;
+    const pz = (Math.random() - 0.5) * (mapH + 3);
+    positions[i3] = px;
+    positions[i3 + 1] = py;
+    positions[i3 + 2] = pz;
+
+    if (isRain) {
+      velocities[i3] = -0.04;
+      velocities[i3 + 1] = -0.22;
+      velocities[i3 + 2] = 0.02;
+    } else if (weather === 'snow') {
+      velocities[i3] = -0.012 - Math.random() * 0.01;
+      velocities[i3 + 1] = -0.02 - Math.random() * 0.015;
+      velocities[i3 + 2] = 0.004;
+    } else if (weather === 'wind') {
+      velocities[i3] = 0.035 + Math.random() * 0.02;
+      velocities[i3 + 1] = -0.008;
+      velocities[i3 + 2] = 0.01;
+    } else {
+      velocities[i3] = 0.004;
+      velocities[i3 + 1] = 0.004 + Math.random() * 0.004;
+      velocities[i3 + 2] = 0.003;
+    }
+
+    _dummy.position.set(px, py, pz);
+    _dummy.rotation.set(0, 0, rotZ);
+    _dummy.updateMatrix();
+    mesh.setMatrixAt(i, _dummy.matrix);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  parent.add(mesh);
+
+  return {
+    mesh,
+    count,
+    positions,
+    velocities,
+    rotZ,
+    halfW: mapW * 0.65,
+    halfH: mapH * 0.65,
+  };
+}
+
+/** Advances instanced weather particles using frame-rate-independent delta time (normalized to 60fps). */
+export function updateParticles(particles: InstancedParticles, stepScale: number) {
+  const { mesh, count, positions, velocities, rotZ, halfW, halfH } = particles;
+  _dummy.rotation.set(0, 0, rotZ);
+  for (let i = 0; i < count; i++) {
+    const i3 = i * 3;
+    let x = positions[i3] + velocities[i3] * stepScale;
+    let y = positions[i3 + 1] + velocities[i3 + 1] * stepScale;
+    let z = positions[i3 + 2] + velocities[i3 + 2] * stepScale;
+    if (y < -0.2) y = 4.6;
+    if (y > 4.8) y = 0.3;
+    if (x > halfW) x = -halfW;
+    if (x < -halfW) x = halfW;
+    if (z > halfH) z = -halfH;
+    if (z < -halfH) z = halfH;
+    positions[i3] = x;
+    positions[i3 + 1] = y;
+    positions[i3 + 2] = z;
+    _dummy.position.set(x, y, z);
+    _dummy.updateMatrix();
+    mesh.setMatrixAt(i, _dummy.matrix);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
 }

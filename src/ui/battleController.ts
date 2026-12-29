@@ -44,6 +44,7 @@ import {
 } from '../engine/pathfinding';
 import { decideUnitAI } from '../engine/ai';
 import { addEquipmentToBag, getEquipmentByUid, syncBattleResultsToCampaign } from '../engine/campaign';
+import { saveCampaign } from '../engine/storage';
 import { HD2DBattleRenderer } from '../graphics/hd2dRenderer';
 import { getHeroPortraitDataUrl } from '../graphics/pixelArt';
 import { soundEngine } from '../audio/soundEngine';
@@ -71,20 +72,28 @@ export function mountBattleScene(
     onDefeat: () => void;
     onRetreatToCamp: () => void;
   },
-) {
+): () => void {
   soundEngine.startBgm(stage.chapterNumber === 9 ? 'final' : 'battle');
 
-  // Once the player leaves, sleeps never resolve, so any turn still in progress stops there.
+  // Once the player leaves, sleeps never resolve and pending timers are cleared, stopping any turn in progress.
   let left = false;
+  const pendingTimers = new Set<number>();
+  const scheduleTimer = (fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      pendingTimers.delete(id);
+      if (!left) fn();
+    }, ms);
+    pendingTimers.add(id);
+    return id;
+  };
   const sleep = (ms: number) =>
     new Promise<void>((resolve) => {
-      window.setTimeout(() => {
-        if (!left) resolve();
-      }, ms);
+      scheduleTimer(resolve, ms);
     });
-  // Spoils won mid-battle are only paid out on victory, so retreating cannot farm them.
+  // Spoils and consumable usage are buffered in battle and committed to campaign on victory.
   let spoilsGold = 0;
   const spoilsEquipmentIds: string[] = [];
+  const battleConsumables: Record<string, number> = { ...campaign.consumables };
 
   const grid: TerrainType[][] = parseMapGrid(stage.mapRows);
   const height = grid.length;
@@ -143,13 +152,61 @@ export function mountBattleScene(
     };
   };
 
+  /** Full-map BFS finding the nearest passable unoccupied tile (safe even when exiting broken ice or crowded spawns). */
+  const findNearestFreeTile = (unit: BattleUnit): GridPoint | null => {
+    const visited = new Uint8Array(width * height);
+    const queue: GridPoint[] = [];
+    const startX = Math.max(0, Math.min(width - 1, unit.x));
+    const startY = Math.max(0, Math.min(height - 1, unit.y));
+    visited[startY * width + startX] = 1;
+    queue.push({ x: startX, y: startY });
+    let head = 0;
+    const dirs = [
+      [0, -1],
+      [0, 1],
+      [-1, 0],
+      [1, 0],
+    ];
+    while (head < queue.length) {
+      const cur = queue[head++];
+      const t = TERRAIN_DATA[grid[cur.y][cur.x]];
+      const canStand = t.passable || Boolean(unit.afloat && t.type === 'water');
+      if (canStand) {
+        const occ = getUnitAt(units, cur.x, cur.y);
+        if (!occ || occ.uid === unit.uid) {
+          return cur;
+        }
+      }
+      for (const [dx, dy] of dirs) {
+        const nx = cur.x + dx;
+        const ny = cur.y + dy;
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+        const idx = ny * width + nx;
+        if (visited[idx]) continue;
+        visited[idx] = 1;
+        queue.push({ x: nx, y: ny });
+      }
+    }
+    return null;
+  };
+
+  /** Moves a unit to the nearest passable tile nobody stands on. */
+  const toFreeTile = (unit: BattleUnit) => {
+    const free = findNearestFreeTile(unit);
+    if (free) {
+      unit.x = free.x;
+      unit.y = free.y;
+    }
+  };
+
   // Build initial BattleUnits
   const units: BattleUnit[] = [];
 
   deployedHeroIds.forEach((heroId, idx) => {
     const slot = stage.deploySlots[idx] ?? stage.deploySlots[0];
-    const rh = campaign.roster.find((r) => r.heroId === heroId)!;
+    const rh = campaign.roster.find((r) => r.heroId === heroId);
     const tpl = HERO_MAP[heroId];
+    if (!rh || !tpl || !slot) return;
     const weapon = cloneEq(getEquipmentByUid(campaign, rh.weaponUid));
     const armor = cloneEq(getEquipmentByUid(campaign, rh.armorUid));
     const accessory = cloneEq(getEquipmentByUid(campaign, rh.accessoryUid));
@@ -168,7 +225,7 @@ export function mountBattleScene(
         ? Math.round(maxHp * 0.65)
         : maxHp;
 
-    units.push({
+    const unit: BattleUnit = {
       uid: `p_${heroId}`,
       heroId,
       name: tpl.name,
@@ -196,7 +253,12 @@ export function mountBattleScene(
       afloat: stage.swimmers?.includes(heroId),
       aiMode: 'aggressive',
       statuses: [],
-    });
+    };
+    if (getUnitAt(units, unit.x, unit.y)) {
+      const free = findNearestFreeTile(unit);
+      if (free) [unit.x, unit.y] = [free.x, free.y];
+    }
+    units.push(unit);
   });
 
   for (const ally of stage.allySpawns ?? []) {
@@ -218,11 +280,17 @@ export function mountBattleScene(
   let activeSkill: StrategySkill | null = null;
   const firedTriggers = new Set<string>();
   const battleLogs: string[] = [`【${stage.name}】開戰！目標：${stage.victoryText}`];
+  let logListEl: HTMLElement | null = null;
+
+  const renderLogList = () => {
+    if (!logListEl) return;
+    logListEl.innerHTML = battleLogs.map((l) => `<div class="battle-log-entry">${l}</div>`).join('');
+  };
 
   const addLog = (msg: string) => {
     battleLogs.unshift(msg);
     if (battleLogs.length > 40) battleLogs.pop();
-    renderSidebar();
+    renderLogList();
   };
 
   // Mount static battle layout shell
@@ -277,11 +345,28 @@ export function mountBattleScene(
   const turnHudEl = container.querySelector('#hud-turn') as HTMLElement;
   const btnEndTurn = container.querySelector('#btn-end-turn') as HTMLButtonElement;
 
+  // Mount stable sidebar slots once so hovering tiles never destroys `.battle-log` scroll position
+  sidebarHost.innerHTML = `
+    <div id="sb-forecast"></div>
+    <div id="sb-unit"></div>
+    <div id="sb-terrain"></div>
+    <div class="koei-panel side-card" style="flex:1;display:flex;flex-direction:column;min-height:110px">
+      <div class="side-card-title"><span>戰況軍報</span><span class="mouse-hint" style="font-size:11px;color:#b8a68a">右鍵取消操作</span></div>
+      <div id="sb-log-list" class="battle-log"></div>
+    </div>
+  `;
+  const sbForecastEl = sidebarHost.querySelector('#sb-forecast') as HTMLElement;
+  const sbUnitEl = sidebarHost.querySelector('#sb-unit') as HTMLElement;
+  const sbTerrainEl = sidebarHost.querySelector('#sb-terrain') as HTMLElement;
+  logListEl = sidebarHost.querySelector('#sb-log-list') as HTMLElement;
+  renderLogList();
+
   const renderer = new HD2DBattleRenderer(hd2dHost, {
     onTileClick: (pt, touch) => void handleTileClick(pt, touch),
     onTileHover: (pt) => handleTileHover(pt),
     onRightClick: () => handleCancel(),
   });
+  // The browser checks drive the shipped build through this, so it is not limited to development
   (window as unknown as { __hd2dRenderer?: HD2DBattleRenderer }).__hd2dRenderer = renderer;
 
   renderer.attachMinimap(container.querySelector('#minimap') as HTMLCanvasElement);
@@ -292,13 +377,20 @@ export function mountBattleScene(
   window.addEventListener('keydown', onBattleKeyDown);
 
   const cleanupBattle = () => {
+    if (left) return;
     left = true;
     uiMode = 'ended';
+    for (const id of pendingTimers) window.clearTimeout(id);
+    pendingTimers.clear();
     window.removeEventListener('keydown', onBattleKeyDown);
+    overlayHost.innerHTML = '';
+    const win = window as unknown as { __hd2dRenderer?: HD2DBattleRenderer };
+    if (win.__hd2dRenderer === renderer) delete win.__hd2dRenderer;
     renderer.stop();
   };
 
-  let dangerTiles = new Set<string>();
+  let warnTiles = new Set<string>();
+  let fleeRouteTiles = new Set<string>();
   const hiddenPits = new Set((stage.scenery ?? []).filter((s) => s.art === 'pit').map((s) => `${s.x},${s.y}`));
   const shownProps = new Set<string>();
   let fleeTile: GridPoint | undefined;
@@ -358,7 +450,7 @@ export function mountBattleScene(
   };
   const markFleeRoute = (u: BattleUnit, goal: GridPoint) => {
     const routes = computeReachableTiles(u, 98, grid, []);
-    dangerTiles = new Set(reconstructPath(routes, goal.x, goal.y).map((t) => `${t.x},${t.y}`));
+    fleeRouteTiles = new Set(reconstructPath(routes, goal.x, goal.y).map((t) => `${t.x},${t.y}`));
   };
   const yielding = ({ ratio, near }: { ratio: number; near?: { heroId: string; reach: number } }) => {
     const speaker = near && units.find((u) => u.alive && u.heroId === near.heroId);
@@ -389,7 +481,7 @@ export function mountBattleScene(
       .flatMap((u) => [-1, 0, 1].flatMap((dx) => [-1, 0, 1].map((dy) => ({ x: u.x + dx, y: u.y + dy }))))
       .filter((t) => TERRAIN_DATA[grid[t.y]?.[t.x]]?.passable)
       .map((t) => `${t.x},${t.y}`);
-  const syncCanvasState = () => {
+  const syncStageMechanics = () => {
     syncStarArray();
     syncMorale();
     syncDisguise();
@@ -400,6 +492,13 @@ export function mountBattleScene(
     if (markEl) {
       markEl.textContent = !from ? '🎯 龐萬春已除' : !marked?.alive ? '🎯 無人暴露' : `🎯 點名：${marked.name}（${target ? '暴露，快找掩蔽' : '已掩蔽'}）`;
     }
+  };
+
+  const syncCanvasState = (withMechanics = true) => {
+    if (left) return;
+    if (withMechanics) syncStageMechanics();
+    const from = bowman();
+    const target = exposedMark();
     const moveTiles = new Set<string>();
     if (uiMode === 'unit_selected') {
       for (const k of reachableMap.keys()) moveTiles.add(k);
@@ -422,6 +521,17 @@ export function mountBattleScene(
       }
     }
 
+    const combinedDanger = new Set<string>([...warnTiles, ...fleeRouteTiles]);
+    if (target) {
+      combinedDanger.add(`${target.x},${target.y}`);
+    }
+    if (burning.turns > 0) {
+      for (const t of burning.tiles) combinedDanger.add(`${t.x},${t.y}`);
+    }
+    if (selectedUnit?.disguised) {
+      for (const k of watchedTiles()) combinedDanger.add(k);
+    }
+
     renderer.setState({
       grid,
       units,
@@ -440,16 +550,15 @@ export function mountBattleScene(
       previewPath,
       escapeTile: stage.escapeTile ?? fleeTile,
       shownProps,
-      dangerTiles: target
-        ? new Set([`${target.x},${target.y}`])
-        : burning.turns > 0
-          ? new Set([...dangerTiles, ...burning.tiles.map((t) => `${t.x},${t.y}`)])
-          : selectedUnit?.disguised
-            ? new Set([...dangerTiles, ...watchedTiles()])
-            : dangerTiles,
+      dangerTiles: combinedDanger,
       actionTiles: stage.triggers.flatMap((t) => ((t.type === 'tile_action' || t.type === 'hero_action') && t.tile && !firedTriggers.has(t.id) && !firedTriggers.has(t.cancelledBy ?? '') && (!t.needs || firedTriggers.has(t.needs)) ? [t.tile] : [])),
       scenery: stage.scenery,
     });
+  };
+
+  const setUiMode = (nextMode: UIMode) => {
+    uiMode = nextMode;
+    updateTopBar();
   };
 
   const updateTopBar = () => {
@@ -473,10 +582,13 @@ export function mountBattleScene(
   };
 
   const showInBattleDialog = (lines: StoryLine[]): Promise<void> => {
+    if (left) return new Promise(() => {}); // like sleep(): whatever was in progress stops here
     if (lines.length === 0) return Promise.resolve();
     const restoreView = renderer.holdView();
     return new Promise((resolve) => {
       let idx = 0;
+      const backdrop = document.createElement('div');
+      backdrop.className = 'battle-dialog-backdrop';
       const box = document.createElement('div');
       box.className = 'koei-panel battle-dialog-modal';
       const draw = () => {
@@ -492,19 +604,22 @@ export function mountBattleScene(
           </div>
         `;
       };
-      box.addEventListener('click', () => {
+      const advanceDialog = () => {
+        if (left) return;
         soundEngine.play('cursor');
         idx += 1;
         if (idx >= lines.length) {
-          box.remove();
+          backdrop.remove();
           restoreView();
           resolve();
         } else {
           draw();
         }
-      });
+      };
+      backdrop.addEventListener('click', advanceDialog);
       draw();
-      overlayHost.appendChild(box);
+      backdrop.appendChild(box);
+      overlayHost.appendChild(backdrop);
     });
   };
 
@@ -586,40 +701,38 @@ export function mountBattleScene(
   const listeners = (speaker: BattleUnit, { reach, max }: { reach: number; max: number }) =>
     waverers(units.filter((u) => manhattan(u, speaker) <= reach), max, 0.8);
 
-  const findAvailableAdjacentTrigger = (unit: BattleUnit): BattleTrigger | null => {
+  const findAvailableAdjacentTriggers = (unit: BattleUnit): BattleTrigger[] => {
+    const available: BattleTrigger[] = [];
     for (const trig of stage.triggers) {
       if ((trig.once && firedTriggers.has(trig.id)) || firedTriggers.has(trig.cancelledBy ?? '') || (trig.needs && !firedTriggers.has(trig.needs))) continue;
-      if (trig.type === 'tile_action' && trig.tile?.x === unit.x && trig.tile.y === unit.y && [trig.byHero ?? unit.heroId].flat().includes(unit.heroId)) return trig;
-      if (trig.type === 'hero_action' && canAct(trig, unit)) return trig;
+      if (trig.type === 'tile_action' && trig.tile?.x === unit.x && trig.tile.y === unit.y && [trig.byHero ?? unit.heroId].flat().includes(unit.heroId)) {
+        available.push(trig);
+        continue;
+      }
+      if (trig.type === 'hero_action' && canAct(trig, unit)) {
+        available.push(trig);
+        continue;
+      }
       if (trig.type !== 'adjacent_duel' && trig.type !== 'adjacent_talk') continue;
       if (trig.heroAId !== unit.heroId && trig.heroBId !== unit.heroId) continue;
       const partnerId = trig.heroAId === unit.heroId ? trig.heroBId : trig.heroAId;
       const partner = units.find((u) => u.alive && u.heroId === partnerId);
       if (partner && trig.flanked && !units.some((u) => u.alive && u !== unit && u.faction === 'player' && !u.disguised && manhattan(u, partner) === 1)) continue;
       if (partner && manhattan(unit, partner) <= (trig.range ?? 1)) {
-        return trig;
+        available.push(trig);
       }
     }
-    return null;
-  };
-
-  /** Moves a unit to the nearest tile nobody stands on. */
-  const toFreeTile = (unit: BattleUnit) => {
-    const [free] = [...computeReachableTiles(unit, 6, grid, units)]
-      .sort((a, b) => a[1].cost - b[1].cost)
-      .map(([k]) => k.split(',').map(Number))
-      .filter(([x, y]) => !getUnitAt(units, x, y));
-    if (free) [unit.x, unit.y] = free;
+    return available;
   };
 
   const executeTrigger = async (trig: BattleTrigger) => {
     if (trig.once) firedTriggers.add(trig.id);
     if (trig.warns) {
-      dangerTiles = new Set(trig.warns.map((t) => `${t.x},${t.y}`));
+      warnTiles = new Set(trig.warns.map((t) => `${t.x},${t.y}`));
       warnedBy = trig;
     }
     // The gun that was aiming has been taken
-    if (warnedBy?.cancelledBy === trig.id) dangerTiles = new Set();
+    if (warnedBy?.cancelledBy === trig.id) warnTiles = new Set();
     for (const t of trig.opens ?? []) {
       grid[t.y][t.x] = trig.opensAs ?? 'castle';
       shownProps.add(`${t.x},${t.y}`);
@@ -716,13 +829,12 @@ export function mountBattleScene(
         renderer.triggerShake(7, 300);
         addLog('🔥 內應舉火！敵軍全員灼傷且防禦下降！');
       } else if (trig.effect.kind === 'heal_unit') {
-        const target = units.find((u) => u.alive && u.heroId === trig.effect!.kind && false) ||
-          units.find((u) => u.alive && u.heroId === (trig.effect as { heroId: string }).heroId);
+        const { heroId, amount } = trig.effect;
+        const target = units.find((u) => u.alive && u.heroId === heroId);
         if (target) {
-          const amt = (trig.effect as { amount: number }).amount;
-          target.hp = Math.min(target.maxHp, target.hp + amt);
+          target.hp = Math.min(target.maxHp, target.hp + amount);
           renderer.spawnEffect('heal', target, target);
-          renderer.spawnFloatingText(target.x, target.y, `+${amt}`, '#63e6be', 1.15);
+          renderer.spawnFloatingText(target.x, target.y, `+${amount}`, '#63e6be', 1.15);
           soundEngine.play('heal');
         }
       } else if (trig.effect.kind === 'fire_trap') {
@@ -747,7 +859,7 @@ export function mountBattleScene(
           for (const t of tiles) renderer.spawnEffect('shell', from, t, 850);
           await sleep(850);
         }
-        if (against) dangerTiles = new Set();
+        if (against) warnTiles = new Set();
         for (const t of tiles) {
           renderer.spawnEffect(hooks ? 'slash' : (fx ?? 'fire'), fx === 'arrow' ? { x: t.x + 3, y: t.y - 2 } : t, t, 900);
           const u = getUnitAt(units, t.x, t.y);
@@ -808,7 +920,7 @@ export function mountBattleScene(
         const { uids, goal } = trig.effect;
         for (const u of units.filter((x) => x.alive && uids.includes(x.uid))) {
           u.goal = goal;
-          u.fleeing = stage.escapeLimit !== undefined;
+          u.fleeing = u.isBoss || stage.escapeLimit !== undefined;
           if (u.isBoss) {
             u.afloat = Boolean(stage.swimmers && !stage.morale);
             fleeTile = goal;
@@ -877,21 +989,21 @@ export function mountBattleScene(
     const fallenLeader = units.find((u) => u.isEssential && !u.alive);
     const allPlayersDead = units.filter((u) => u.faction === 'player' && u.alive).length === 0;
     if (fallenLeader || allPlayersDead || turn > stage.turnLimit) {
-      uiMode = 'ended';
+      setUiMode('ended');
       soundEngine.play('defeat');
       showResultModal(false, turn > stage.turnLimit ? '已超過回合上限，戰機盡失！' : fallenLeader?.faction === 'ally' ? `${fallenLeader.name}力戰而倒，殿門失守，官家已被挾持！` : '主帥宋江敗退，梁山義師被迫撤軍！');
       return true;
     }
 
     if (fleeTile && units.some((u) => u.alive && u.isBoss && u.x === fleeTile!.x && u.y === fleeTile!.y)) {
-      uiMode = 'ended';
+      setUiMode('ended');
       soundEngine.play('defeat');
       showResultModal(false, '敵軍主將已突圍逃脫，功虧一簣！');
       return true;
     }
 
     if (stage.escapeLimit !== undefined && fledCount > stage.escapeLimit) {
-      uiMode = 'ended';
+      setUiMode('ended');
       soundEngine.play('defeat');
       showResultModal(false, `已有 ${fledCount} 名官軍逃回濟州，截擊失敗！`);
       return true;
@@ -919,25 +1031,57 @@ export function mountBattleScene(
     }
 
     if (won) {
-      uiMode = 'ended';
+      setUiMode('ended');
       soundEngine.play('victory');
       syncBattleResultsToCampaign(campaign, units);
-      campaign.gold += stage.goldReward + spoilsGold;
-      for (const id of spoilsEquipmentIds) addEquipmentToBag(campaign, id);
-      if (stage.rewardEquipmentId) {
-        addEquipmentToBag(campaign, stage.rewardEquipmentId);
+      campaign.consumables = { ...battleConsumables };
+
+      const firstClear = !campaign.completedStages.includes(stage.id);
+      const stageGoldEarned = firstClear ? stage.goldReward : Math.round(stage.goldReward * 0.25);
+      const totalGoldEarned = stageGoldEarned + spoilsGold;
+      campaign.gold += totalGoldEarned;
+
+      const grantedGearNames: string[] = [];
+      const grantGearOnceIfTreasure = (eqId: string) => {
+        const tpl = EQUIPMENT_MAP[eqId];
+        if (!tpl) return;
+        if (tpl.rarity === 'treasure' && campaign.equipmentBag.some((e) => e.templateId === eqId)) {
+          return;
+        }
+        if (addEquipmentToBag(campaign, eqId)) {
+          grantedGearNames.push(tpl.name);
+        }
+      };
+
+      for (const id of spoilsEquipmentIds) grantGearOnceIfTreasure(id);
+      if (firstClear && stage.rewardEquipmentId) {
+        grantGearOnceIfTreasure(stage.rewardEquipmentId);
       }
-      if (!campaign.completedStages.includes(stage.id)) {
+      if (firstClear) {
         campaign.completedStages.push(stage.id);
       }
-      showResultModal(true, reason);
+      saveCampaign(campaign);
+      showResultModal(true, reason, {
+        stageGoldEarned,
+        spoilsGold,
+        grantedGearNames,
+        firstClear,
+      });
       return true;
     }
     return false;
   };
 
-  const showResultModal = (victory: boolean, reason: string) => {
-    const rewardGear = victory && stage.rewardEquipmentId ? EQUIPMENT_MAP[stage.rewardEquipmentId]?.name : null;
+  const showResultModal = (
+    victory: boolean,
+    reason: string,
+    summary?: {
+      stageGoldEarned: number;
+      spoilsGold: number;
+      grantedGearNames: string[];
+      firstClear: boolean;
+    },
+  ) => {
     const backdrop = document.createElement('div');
     backdrop.className = 'modal-backdrop';
     backdrop.innerHTML = `
@@ -947,11 +1091,11 @@ export function mountBattleScene(
         </div>
         <div style="font-size:15px;color:#e6dac4;line-height:1.6">${reason}</div>
         ${
-          victory
+          victory && summary
             ? `<div style="background:rgba(0,0,0,0.35);border:1px solid #7d5f2c;padding:12px;font-size:14px;color:#ffe499">
-                <div>戰役賞金：+${stage.goldReward} 兩</div>
-                ${rewardGear ? `<div style="margin-top:4px">過關寶物：【${rewardGear}】</div>` : ''}
-                <div style="margin-top:4px;font-size:12.5px;color:#b8a68a">所有參戰好漢等級、經驗與裝備熟練度已保留！</div>
+                <div>${summary.firstClear ? '戰役賞金' : '重戰犒賞'}：+${summary.stageGoldEarned} 兩${summary.spoilsGold > 0 ? `（另得戰利品 +${summary.spoilsGold} 兩）` : ''}</div>
+                ${summary.grantedGearNames.length > 0 ? `<div style="margin-top:4px">獲得寶物：${summary.grantedGearNames.map((n) => `【${n}】`).join(' ')}</div>` : ''}
+                <div style="margin-top:4px;font-size:12.5px;color:#b8a68a">所有參戰好漢等級、經驗與裝備熟練度已儲存！</div>
               </div>`
             : ''
         }
@@ -973,7 +1117,7 @@ export function mountBattleScene(
 
   // === Combat Execution ===
   const performPhysicalAttack = async (attacker: BattleUnit, defender: BattleUnit) => {
-    uiMode = 'busy';
+    setUiMode('busy');
     clearActionMenu();
     attacker.facing = defender.x < attacker.x ? 'left' : defender.x > attacker.x ? 'right' : attacker.facing;
     const fc = calculateAttackForecast(attacker, defender, grid);
@@ -1041,7 +1185,10 @@ export function mountBattleScene(
         defender.facing = attacker.x < defender.x ? 'left' : attacker.x > defender.x ? 'right' : defender.facing;
         await doStrike(defender, attacker, fc.defenderDamage, fc.defenderHit, fc.defenderCrit, '反擊 ');
         if (!attacker.alive) {
+          awardExpWithLog(defender, 46 + (attacker.isBoss ? 30 : 0), 34, 0);
           await checkUnitDefeatedTriggers(attacker);
+        } else {
+          awardExpWithLog(defender, 18, 18, 0);
         }
       }
     }
@@ -1052,7 +1199,7 @@ export function mountBattleScene(
     selectedUnit = null;
     originPosBeforeMove = null;
     if (!checkBattleEnd() && phase === 'player') {
-      uiMode = 'idle';
+      setUiMode('idle');
       syncCanvasState();
       renderSidebar();
       checkAutoEndPlayerTurn();
@@ -1060,7 +1207,7 @@ export function mountBattleScene(
   };
 
   const performStrategy = async (caster: BattleUnit, skill: StrategySkill, centerX: number, centerY: number) => {
-    uiMode = 'busy';
+    setUiMode('busy');
     clearActionMenu();
     caster.mp = Math.max(0, caster.mp - skill.mpCost);
     const aoeTiles = getStrategyAoeTiles(centerX, centerY, skill.aoe, width, height);
@@ -1170,17 +1317,17 @@ export function mountBattleScene(
 
     await sleep(320);
     if (!checkBattleEnd() && phase === 'player') {
-      uiMode = 'idle';
+      setUiMode('idle');
       syncCanvasState();
       renderSidebar();
       checkAutoEndPlayerTurn();
     }
   };
 
-  const performUseConsumable = async (unit: BattleUnit, consumableId: string) => {
+  const performUseConsumable = (unit: BattleUnit, consumableId: string) => {
     const item = CONSUMABLE_MAP[consumableId];
-    if (!item || (campaign.consumables[consumableId] ?? 0) <= 0) return;
-    campaign.consumables[consumableId] -= 1;
+    if (!item || (battleConsumables[consumableId] ?? 0) <= 0) return;
+    battleConsumables[consumableId] -= 1;
 
     soundEngine.play('heal');
     renderer.spawnEffect('heal', unit, unit, 480);
@@ -1207,10 +1354,12 @@ export function mountBattleScene(
     selectedUnit = null;
     originPosBeforeMove = null;
     clearActionMenu();
-    uiMode = 'idle';
+    setUiMode('idle');
     syncCanvasState();
     renderSidebar();
-    checkAutoEndPlayerTurn();
+    if (!checkBattleEnd()) {
+      checkAutoEndPlayerTurn();
+    }
   };
 
   // === Player Input & Action Menu ===
@@ -1219,7 +1368,7 @@ export function mountBattleScene(
   };
 
   const openActionMenu = (unit: BattleUnit) => {
-    uiMode = 'action_menu';
+    setUiMode('action_menu');
     const cls = UNIT_CLASSES[unit.classId];
     const atkGridPts = getAttackableTiles(unit.x, unit.y, cls.attackPattern, width, height);
     const hasEnemyInRange = atkGridPts.some((pt) => {
@@ -1229,28 +1378,39 @@ export function mountBattleScene(
     const learnedSkills = cls.skills
       .map((id) => STRATEGY_MAP[id])
       .filter((sk): sk is StrategySkill => Boolean(sk && unit.level >= sk.minLevel));
-    const hasConsumables = CONSUMABLE_LIST.some((c) => (campaign.consumables[c.id] ?? 0) > 0);
-    const adjTrigger = findAvailableAdjacentTrigger(unit);
+    const hasConsumables = CONSUMABLE_LIST.some((c) => (battleConsumables[c.id] ?? 0) > 0);
+    const adjTriggers = findAvailableAdjacentTriggers(unit);
     const hostage = hostageBeside(units, unit);
-    // Tell the player how many foes a trap would catch right now
-    const trap = adjTrigger?.effect?.kind === 'fire_trap' ? adjTrigger.effect.tiles : null;
-    const backlash = adjTrigger?.effect?.kind === 'fire_trap' && adjTrigger.effect.against === 'player';
-    const falling = adjTrigger?.effect?.kind === 'fire_trap' && adjTrigger.effect.fx === 'earth';
-    const caught = trap?.filter((t) => { const u = getUnitAt(units, t.x, t.y); return u && (u.faction === 'enemy') !== backlash; }).length;
-    const offer = adjTrigger?.effect?.kind === 'surrender' ? adjTrigger.effect : null;
-    const intoWind = adjTrigger?.effect?.kind === 'fire_trap' && adjTrigger.effect.boats && !fairWind();
+
+    const triggerButtonsHtml = adjTriggers
+      .map((trig, idx) => {
+        const trap = trig.effect?.kind === 'fire_trap' ? trig.effect.tiles : null;
+        const backlash = trig.effect?.kind === 'fire_trap' && trig.effect.against === 'player';
+        const falling = trig.effect?.kind === 'fire_trap' && trig.effect.fx === 'earth';
+        const caught = trap?.filter((t) => {
+          const u = getUnitAt(units, t.x, t.y);
+          return u && (u.faction === 'enemy') !== backlash;
+        }).length;
+        const offer = trig.effect?.kind === 'surrender' ? trig.effect : null;
+        const intoWind = trig.effect?.kind === 'fire_trap' && trig.effect.boats && !fairWind();
+        const badge = intoWind
+          ? '逆風！燒自己'
+          : trap
+            ? `${backlash ? (falling ? '我軍遭落石' : '我軍中箭') : '敵'} ${caught}`
+            : offer
+              ? `可降 ${yielding(offer).length}`
+              : '★';
+        return `<button class="btn action-btn duel-btn" data-trigger-idx="${idx}">
+            <span>${trig.label ?? (trig.type === 'adjacent_duel' ? '⚔ 發動單挑！' : '💬 戰場對話')}</span>
+            <span>${badge}</span>
+          </button>`;
+      })
+      .join('');
 
     actionMenuHost.innerHTML = `
       <div class="koei-panel action-menu-box">
         <div class="action-menu-title">${unit.name}・行動指令</div>
-        ${
-          adjTrigger
-            ? `<button id="act-trigger" class="btn action-btn duel-btn">
-                <span>${adjTrigger.label ?? (adjTrigger.type === 'adjacent_duel' ? '⚔ 發動單挑！' : '💬 戰場對話')}</span>
-                <span>${intoWind ? '逆風！燒自己' : trap ? `${backlash ? (falling ? '我軍遭落石' : '我軍中箭') : '敵'} ${caught}` : offer ? `可降 ${yielding(offer).length}` : '★'}</span>
-              </button>`
-            : ''
-        }
+        ${triggerButtonsHtml}
         ${hostage ? `<button id="act-escort" class="btn action-btn duel-btn"><span>🤝 護送文官離場</span><span>+${stage.hostages!.gold} 兩</span></button>` : ''}
         <button id="act-attack" class="btn action-btn" ${hasEnemyInRange ? '' : 'disabled'}>
           <span>攻擊</span><span style="font-size:11px;color:#b8a68a">${hasEnemyInRange ? '目標在內' : '無敵'}</span>
@@ -1271,7 +1431,7 @@ export function mountBattleScene(
     `;
 
     const spendTurnOn = async (deed: () => void | Promise<void>) => {
-      uiMode = 'busy';
+      setUiMode('busy');
       clearActionMenu();
       await deed();
       unmask(unit);
@@ -1280,13 +1440,19 @@ export function mountBattleScene(
       selectedUnit = null;
       originPosBeforeMove = null;
       if (!checkBattleEnd()) {
-        uiMode = 'idle';
+        setUiMode('idle');
         syncCanvasState();
         renderSidebar();
         checkAutoEndPlayerTurn();
       }
     };
-    actionMenuHost.querySelector('#act-trigger')?.addEventListener('click', () => adjTrigger && void spendTurnOn(() => executeTrigger(adjTrigger)));
+    actionMenuHost.querySelectorAll('[data-trigger-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number((btn as HTMLElement).dataset.triggerIdx);
+        const trig = adjTriggers[idx];
+        if (trig) void spendTurnOn(() => executeTrigger(trig));
+      });
+    });
     actionMenuHost.querySelector('#act-escort')?.addEventListener('click', () => hostage && void spendTurnOn(() => {
       hostage.alive = false;
       rescued += 1;
@@ -1384,7 +1550,7 @@ export function mountBattleScene(
 
   const openItemSubmenu = (unit: BattleUnit) => {
     uiMode = 'choose_item';
-    const items = CONSUMABLE_LIST.filter((c) => (campaign.consumables[c.id] ?? 0) > 0);
+    const items = CONSUMABLE_LIST.filter((c) => (battleConsumables[c.id] ?? 0) > 0);
     actionMenuHost.innerHTML = `
       <div class="koei-panel action-menu-box" style="width:236px">
         <div class="action-menu-title">${unit.name}・使用道具</div>
@@ -1393,7 +1559,7 @@ export function mountBattleScene(
             (c) => `
           <button class="btn action-btn btn-use-item" data-item="${c.id}" title="${c.description}">
             <span>${c.name}</span>
-            <span style="font-size:11px;color:#ffe066">×${campaign.consumables[c.id]}</span>
+            <span style="font-size:11px;color:#ffe066">×${battleConsumables[c.id]}</span>
           </button>`,
           )
           .join('')}
@@ -1403,7 +1569,7 @@ export function mountBattleScene(
     actionMenuHost.querySelectorAll('.btn-use-item').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = (btn as HTMLElement).dataset.item!;
-        void performUseConsumable(unit, id);
+        performUseConsumable(unit, id);
       });
     });
     actionMenuHost.querySelector('#act-back-menu')?.addEventListener('click', () => {
@@ -1445,10 +1611,13 @@ export function mountBattleScene(
     }
   };
 
+  const canControlUnit = (u: BattleUnit | undefined): u is BattleUnit =>
+    Boolean(u && u.alive && u.faction === 'player' && !u.acted && !hasStatus(u, 'confused'));
+
   const handleTileHover = (pt: GridPoint | null) => {
     if (hoverTile?.x === pt?.x && hoverTile?.y === pt?.y) return;
     hoverTile = pt;
-    syncCanvasState();
+    syncCanvasState(false);
     renderSidebar();
   };
 
@@ -1471,13 +1640,13 @@ export function mountBattleScene(
     const clickedUnit = getUnitAt(units, pt.x, pt.y);
 
     if (uiMode === 'idle') {
-      if (clickedUnit && clickedUnit.faction === 'player' && !clickedUnit.acted && !hasStatus(clickedUnit, 'confused')) {
+      if (canControlUnit(clickedUnit)) {
         soundEngine.play('select');
         selectedUnit = clickedUnit;
         originPosBeforeMove = { x: clickedUnit.x, y: clickedUnit.y };
         const stats = computeUnitStats(clickedUnit, grid[clickedUnit.y][clickedUnit.x]);
         reachableMap = computeReachableTiles(clickedUnit, stats.move, grid, units);
-        uiMode = 'unit_selected';
+        setUiMode('unit_selected');
         syncCanvasState();
         renderSidebar();
       } else if (clickedUnit) {
@@ -1494,12 +1663,13 @@ export function mountBattleScene(
         const pit = path.findIndex((p) => hiddenPits.has(`${p.x},${p.y}`));
         if (pit > 0) path = path.slice(0, pit + 1);
         if (path.length > 1) {
-          uiMode = 'busy';
+          setUiMode('busy');
           soundEngine.play('step');
           const lastDirX = path[path.length - 1].x - path[path.length - 2].x;
           if (lastDirX < 0) selectedUnit.facing = 'left';
           if (lastDirX > 0) selectedUnit.facing = 'right';
           await renderer.animateMove(selectedUnit.uid, path, 75);
+          if (left) return;
           ({ x: selectedUnit.x, y: selectedUnit.y } = path[path.length - 1]);
           if (pit > 0) {
             const k = `${selectedUnit.x},${selectedUnit.y}`;
@@ -1520,8 +1690,8 @@ export function mountBattleScene(
         return;
       }
 
-      // Clicking another unacted player unit switches selection immediately
-      if (clickedUnit && clickedUnit.faction === 'player' && !clickedUnit.acted && clickedUnit.uid !== selectedUnit.uid) {
+      // Clicking another unacted, non-confused player unit switches selection immediately
+      if (canControlUnit(clickedUnit) && clickedUnit.uid !== selectedUnit.uid) {
         soundEngine.play('select');
         selectedUnit = clickedUnit;
         originPosBeforeMove = { x: clickedUnit.x, y: clickedUnit.y };
@@ -1661,6 +1831,7 @@ export function mountBattleScene(
           if (dx < 0) actor.facing = 'left';
           if (dx > 0) actor.facing = 'right';
           await renderer.animateMove(actor.uid, path, 68);
+          if (left) return;
           actor.x = decision.moveTo.x;
           actor.y = decision.moveTo.y;
           syncCanvasState();
@@ -1679,6 +1850,10 @@ export function mountBattleScene(
         await sleep(1100);
         checkBattleEnd();
         return;
+      }
+
+      if (actor.fleeing && actor.isBoss && fleeTile && actor.x === fleeTile.x && actor.y === fleeTile.y) {
+        if (checkBattleEnd()) return;
       }
 
       if (actor.fleeing && !actor.isBoss && actor.x === actor.goal?.x && actor.y === actor.goal.y) {
@@ -1735,7 +1910,7 @@ export function mountBattleScene(
       lines: [{ speakerId: boss.heroId, speakerName: boss.name, title: boss.nickname, text: '完了，全完了……備馬！快替本帥備馬！回京，回京！！' }],
       effect: { kind: 'send', uids: [boss.uid], goal: stage.morale.flee },
     });
-    boss.statuses.push({ type: 'confused', turns: 3 }); // two turns lost in the panic: time to reach him
+    applyStatus(boss, 'confused', 3); // two turns lost in the panic: time to reach him
     syncCanvasState();
   };
 
@@ -1778,40 +1953,48 @@ export function mountBattleScene(
 
   const endPlayerTurn = async () => {
     if (phase !== 'player' || uiMode === 'busy' || isEnded()) return;
+    setUiMode('busy');
     clearActionMenu();
     selectedUnit = null;
     originPosBeforeMove = null;
     activeSkill = null;
     syncCanvasState();
+    if (checkBattleEnd()) return;
 
     for (const trig of stage.triggers) {
       const target = trig.type === 'hp_below' && !firedTriggers.has(trig.id) && units.find((u) => u.alive && u.heroId === trig.targetHeroId);
       if (!target || target.hp > target.maxHp * (trig.hpRatio ?? 0)) continue;
       const { effect } = trig;
       if (effect?.kind === 'maim' && !units.some((u) => u.alive && u.heroId === effect.heroId)) continue;
-      uiMode = 'busy';
       await executeTrigger(trig);
+      if (checkBattleEnd() || left) return;
     }
 
     await settleMorale();
+    if (checkBattleEnd() || left) return;
     await raiseSuspicion();
+    if (checkBattleEnd() || left) return;
     await looseMarkedArrow();
+    if (checkBattleEnd() || left) return;
     await runAIPhase('ally');
-    if (isEnded()) return;
+    if (isEnded() || left) return;
     await runAIPhase('enemy');
-    if (isEnded()) return;
+    if (isEnded() || left) return;
 
     turn += 1;
     if (checkBattleEnd()) return;
 
     phase = 'player';
-    uiMode = 'busy';
-    updateTopBar();
+    setUiMode('busy');
     await showPhaseBanner(`第 ${turn} 回合・我軍行動`, 820);
-    if (stage.shiftingWind && turn % 3 === 1) await showPhaseBanner(fairWind() ? '風 轉 西 風 ▶ 順 風' : '◀ 風 轉 東 風 逆 風', 900);
+    if (left) return;
+    if (stage.shiftingWind && turn % 3 === 1) {
+      await showPhaseBanner(fairWind() ? '風 轉 西 風 ▶ 順 風' : '◀ 風 轉 東 風 逆 風', 900);
+      if (left) return;
+    }
     await processFactionTurnStart('player');
-    uiMode = 'idle';
-    updateTopBar();
+    if (left || isEnded()) return;
+    setUiMode('idle');
     syncCanvasState();
     renderSidebar();
   };
@@ -1820,11 +2003,19 @@ export function mountBattleScene(
     if (phase !== 'player' || uiMode !== 'idle') return;
     const remaining = units.filter((u) => u.alive && u.faction === 'player' && !u.acted && !hasStatus(u, 'confused'));
     if (remaining.length === 0) {
-      window.setTimeout(() => void endPlayerTurn(), 350);
+      scheduleTimer(() => void endPlayerTurn(), 350);
     }
   };
 
-  // === Sidebar Renderer (Terrain, Unit Card, Cao Cao Zhuan Forecast, Battle Log) ===
+  const STATUS_LABEL: Record<BattleUnit['statuses'][number]['type'], { name: string; color: string }> = {
+    atkUp: { name: '攻↑', color: '#2f9e44' },
+    defUp: { name: '防↑', color: '#2b7de9' },
+    moveUp: { name: '行↑', color: '#0ca678' },
+    defDown: { name: '破防', color: '#d64545' },
+    confused: { name: '混亂', color: '#9d4edd' },
+  };
+
+  // === Incremental Sidebar Renderer (Terrain, Unit Card, Cao Cao Zhuan Forecast; Log List stays untouched on hover) ===
   const renderSidebar = () => {
     const hoveredUnit = hoverTile ? getUnitAt(units, hoverTile.x, hoverTile.y) : undefined;
     const focusUnit = hoveredUnit ?? selectedUnit ?? units.find((u) => u.faction === 'player' && u.alive);
@@ -1841,13 +2032,15 @@ export function mountBattleScene(
       attackTiles.has(`${hoveredUnit.x},${hoveredUnit.y}`)
     ) {
       const fc: AttackForecast = calculateAttackForecast(selectedUnit, hoveredUnit, grid);
+      const secondHit = fc.attackerDouble ? Math.round(fc.attackerDamage * 0.85) : 0;
+      const totalDmg = fc.attackerDamage + secondHit;
       forecastHtml = `
         <div class="koei-panel side-card forecast-card">
           <div class="side-card-title"><span>⚔ 交戰預測</span><span style="color:#ffd466">${fc.attackerDouble ? '連擊發動!' : '物理攻擊'}</span></div>
           <div class="forecast-cols">
             <div>
               <div style="color:#78b4ff;font-weight:700">${selectedUnit.name}</div>
-              <div>預估傷害：<strong style="color:#ffd43b">${fc.attackerDamage}${fc.attackerDouble ? ' ×2' : ''}</strong></div>
+              <div>預估傷害：<strong style="color:#ffd43b">${fc.attackerDouble ? `${fc.attackerDamage}+${secondHit}` : fc.attackerDamage}</strong></div>
               <div>命中率：${fc.attackerHit}%</div>
               <div>會心率：${fc.attackerCrit}%</div>
             </div>
@@ -1857,9 +2050,9 @@ export function mountBattleScene(
                 fc.canCounter
                   ? `<div>反擊傷害：<strong style="color:#ff8787">${fc.defenderDamage}</strong></div>
                      <div>反擊命中：${fc.defenderHit}%</div>
-                     <div>剩餘 HP：${Math.max(0, hoveredUnit.hp - fc.attackerDamage)}</div>`
+                     <div>剩餘 HP：${Math.max(0, hoveredUnit.hp - totalDmg)}</div>`
                   : `<div style="color:#78e08f;margin-top:6px">無法反擊！</div>
-                     <div>剩餘 HP：${Math.max(0, hoveredUnit.hp - fc.attackerDamage)}</div>`
+                     <div>剩餘 HP：${Math.max(0, hoveredUnit.hp - totalDmg)}</div>`
               }
             </div>
           </div>
@@ -1870,7 +2063,10 @@ export function mountBattleScene(
       selectedUnit &&
       activeSkill &&
       hoveredUnit &&
-      strategyTiles.has(`${hoveredUnit.x},${hoveredUnit.y}`)
+      strategyTiles.has(`${hoveredUnit.x},${hoveredUnit.y}`) &&
+      (activeSkill.targetFaction === 'ally'
+        ? !isHostile(selectedUnit.faction, hoveredUnit.faction)
+        : isHostile(selectedUnit.faction, hoveredUnit.faction))
     ) {
       const fc: StrategyForecast = calculateStrategyForecast(selectedUnit, activeSkill, hoveredUnit, grid, weather);
       forecastHtml = `
@@ -1899,6 +2095,15 @@ export function mountBattleScene(
       const wName = focusUnit.weapon ? `${EQUIPMENT_MAP[focusUnit.weapon.templateId]?.name} Lv.${focusUnit.weapon.level}` : '無';
       const aName = focusUnit.armor ? `${EQUIPMENT_MAP[focusUnit.armor.templateId]?.name} Lv.${focusUnit.armor.level}` : '無';
       const accName = focusUnit.accessory ? EQUIPMENT_MAP[focusUnit.accessory.templateId]?.name : '無';
+      const statusPills = [
+        ...(focusUnit.disguised ? ['<span class="status-pill" style="background:#6f42c1">臥底</span>'] : []),
+        ...focusUnit.statuses
+          .filter((s) => s.turns > 0)
+          .map((s) => {
+            const meta = STATUS_LABEL[s.type];
+            return `<span class="status-pill" style="background:${meta.color}">${meta.name} ${s.turns}T</span>`;
+          }),
+      ].join('');
 
       unitCardHtml = `
         <div class="koei-panel side-card">
@@ -1910,17 +2115,18 @@ export function mountBattleScene(
             <img class="pixel-img" src="${getHeroPortraitDataUrl(focusUnit.heroId)}" />
             <div style="flex:1;font-size:12px">
               <div style="display:flex;justify-content:space-between"><span>HP</span><strong>${focusUnit.hp} / ${focusUnit.maxHp}</strong></div>
-              <div class="bar-track"><div class="bar-fill-hp" style="width:${(focusUnit.hp / focusUnit.maxHp) * 100}%"></div></div>
+              <div class="bar-track"><div class="bar-fill-hp" style="width:${focusUnit.maxHp > 0 ? (focusUnit.hp / focusUnit.maxHp) * 100 : 0}%"></div></div>
               <div style="display:flex;justify-content:space-between;margin-top:4px"><span>MP</span><strong>${focusUnit.mp} / ${focusUnit.maxMp}</strong></div>
               <div class="bar-track"><div class="bar-fill-mp" style="width:${focusUnit.maxMp ? (focusUnit.mp / focusUnit.maxMp) * 100 : 0}%"></div></div>
               ${
                 focusUnit.faction === 'player'
                   ? `<div style="display:flex;justify-content:space-between;margin-top:4px"><span>EXP</span><span>${focusUnit.exp}/100</span></div>
-                     <div class="bar-track"><div class="bar-fill-exp" style="width:${focusUnit.exp}%"></div></div>`
+                     <div class="bar-track"><div class="bar-fill-exp" style="width:${Math.min(100, focusUnit.exp)}%"></div></div>`
                   : ''
               }
             </div>
           </div>
+          ${statusPills ? `<div class="unit-status-pills">${statusPills}</div>` : ''}
           <div class="stat-grid" style="font-size:12px;margin-top:4px">
             <div class="stat-row"><span>攻擊</span><strong>${uStats.atk}</strong></div>
             <div class="stat-row"><span>防禦</span><strong>${uStats.def}</strong></div>
@@ -1936,9 +2142,9 @@ export function mountBattleScene(
     }
 
     const terrainAdapt = focusUnit ? tInfo.adapt[focusUnit.classId] ?? 100 : 100;
-    sidebarHost.innerHTML = `
-      ${forecastHtml}
-      ${unitCardHtml}
+    sbForecastEl.innerHTML = forecastHtml;
+    sbUnitEl.innerHTML = unitCardHtml;
+    sbTerrainEl.innerHTML = `
       <div class="koei-panel side-card">
         <div class="side-card-title">
           <span>地形：${tInfo.name} (${tilePt.x}, ${tilePt.y})</span>
@@ -1949,18 +2155,12 @@ export function mountBattleScene(
           <span>每回合回復：${tInfo.healPercent > 0 ? `+${tInfo.healPercent}% HP` : '無'}</span>
         </div>
       </div>
-
-      <div class="koei-panel side-card" style="flex:1;display:flex;flex-direction:column;min-height:110px">
-        <div class="side-card-title"><span>戰況軍報</span><span class="mouse-hint" style="font-size:11px;color:#b8a68a">右鍵取消操作</span></div>
-        <div class="battle-log">
-          ${battleLogs.map((l) => `<div class="battle-log-entry">${l}</div>`).join('')}
-        </div>
-      </div>
     `;
   };
 
   // Top bar buttons
   btnEndTurn.addEventListener('click', () => {
+    if (btnEndTurn.disabled) return;
     soundEngine.play('select');
     void endPlayerTurn();
   });
@@ -1992,13 +2192,15 @@ export function mountBattleScene(
   renderer.start();
 
   void (async () => {
-    uiMode = 'busy';
-    updateTopBar();
+    setUiMode('busy');
     await showPhaseBanner(`第 1 回合・${stage.name}`, 900);
+    if (left) return;
     await processFactionTurnStart('player');
-    uiMode = 'idle';
-    updateTopBar();
+    if (left || isEnded()) return;
+    setUiMode('idle');
     syncCanvasState();
     renderSidebar();
   })();
+
+  return cleanupBattle;
 }

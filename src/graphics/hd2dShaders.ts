@@ -43,12 +43,13 @@ export const HD2DPostShader = {
       col += uRayColor * shafts * topRightFalloff * uRayIntensity;
 
       // 2. Octopath Filmic Split-Tone (warm amber highlights / deep indigo shadows)
-      float luma = dot(col, vec3(0.299, 0.587, 0.114));
+      const vec3 LUMA_709 = vec3(0.2126, 0.7152, 0.0722);
+      float luma = dot(col, LUMA_709);
       vec3 shadowTint = vec3(0.95, 0.97, 1.05);
       vec3 highlightTint = vec3(1.0 + uWarmth, 1.0 + uWarmth * 0.52, 1.0 - uWarmth * 0.45);
       col *= mix(shadowTint, highlightTint, smoothstep(0.15, 0.85, luma));
 
-      col = max(mix(vec3(dot(col, vec3(0.299, 0.587, 0.114))), col, 1.12), 0.0);
+      col = max(mix(vec3(dot(col, LUMA_709)), col, 1.12), 0.0);
 
       // 3. Gentle Cinematic Vignette
       vec2 centered = (vUv - 0.5) * vec2(1.15, 1.02);
@@ -59,57 +60,3 @@ export const HD2DPostShader = {
     }
   `,
 };
-
-/**
- * Animated Shimmering HD-2D Reflective Water Shader (golden sun sparkles & layered ripples)
- */
-export function createHD2DWaterMaterial(sunTint = '#ffcf86'): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
-    transparent: true,
-    uniforms: {
-      uTime: { value: 0 },
-      uDeepColor: { value: new THREE.Color('#143e59') },
-      uShallowColor: { value: new THREE.Color('#2d7d9c') },
-      uSunColor: { value: new THREE.Color(sunTint) },
-    },
-    vertexShader: /* glsl */ `
-      varying vec2 vUv;
-      varying vec3 vWorldPos;
-      void main() {
-        vUv = uv;
-        vec4 wp = modelMatrix * vec4(position, 1.0);
-        vWorldPos = wp.xyz;
-        gl_Position = projectionMatrix * viewMatrix * wp;
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      uniform float uTime;
-      uniform vec3 uDeepColor;
-      uniform vec3 uShallowColor;
-      uniform vec3 uSunColor;
-      varying vec2 vUv;
-      varying vec3 vWorldPos;
-
-      void main() {
-        vec2 p = vWorldPos.xz * 2.2;
-        float w1 = sin(p.x * 2.6 + uTime * 1.9 + sin(p.y * 1.8) * 1.2);
-        float w2 = cos(p.y * 3.1 - uTime * 1.5 + sin(p.x * 2.2) * 1.0);
-        float ripple = (w1 + w2) * 0.25 + 0.5;
-
-        // Quantized pixel-ish shimmer bands for authentic HD-2D aesthetic
-        float band = floor(ripple * 5.0) / 5.0;
-        vec3 col = mix(uDeepColor, uShallowColor, band);
-
-        // Sparkling golden sun glints (bright enough to catch subtle Bloom!)
-        float sparkle = smoothstep(0.86, 0.97, sin(p.x * 5.2 + uTime * 2.4) * cos(p.y * 4.8 - uTime * 1.9));
-        col += uSunColor * sparkle * 0.95;
-
-        // Soft foam lines
-        float foam = smoothstep(0.76, 0.88, ripple) * 0.24;
-        col += vec3(0.82, 0.93, 0.98) * foam;
-
-        gl_FragColor = vec4(col, 0.88);
-      }
-    `,
-  });
-}

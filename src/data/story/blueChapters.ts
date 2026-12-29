@@ -121,6 +121,7 @@ export const BLUE_CHAPTERS: StoryChapter[] = [
               label: '「寧可朝廷負我，不可我負朝廷」——婉拒脫身暗計',
               sublabel: '藍線・純忠路線（忠義值 +10，邁向經典史實悲歌結局）',
               alignmentDelta: 10,
+              clearFlags: ['yanqing_counterplan'],
               followUp: [
                 {
                   speakerId: 'songjiang',

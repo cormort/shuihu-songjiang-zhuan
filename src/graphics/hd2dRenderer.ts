@@ -1,4 +1,3 @@
-import { Minimap } from './minimap';
 import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
@@ -7,11 +6,12 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { BattleUnit, Faction } from '../types/game';
 import { GridPoint } from '../engine/pathfinding';
-import { BattleRenderState, FloatingText, MovingSpriteAnim } from './battleCanvas';
+import { BattleRenderState, FloatingText, MovingSpriteAnim } from './renderTypes';
+import { Minimap } from './minimap';
 import { releaseHD2DTextures } from './hd2dAssets';
 import { ActiveEffect, createEffect, EffectKind, updateEffect } from './hd2dEffects';
 import { drawFloatingText, drawUnitHud, ScreenPoint } from './hd2dHud';
-import { buildDiorama, fadeTrees, Diorama, WEATHER_LOOK } from './hd2dMap';
+import { Diorama, fadeTrees, updateParticles, WEATHER_LOOK } from './hd2dMap';
 import { buildPaintedDiorama, propTexture } from './paintedMap';
 import { HD2DPostShader } from './hd2dShaders';
 import { getHD2DUnitTexture, getUnitPlaneSize } from './hd2dUnits';
@@ -22,13 +22,17 @@ import { addMesh, disposeTree } from './hd2dUtils';
 const CAM_SQUASH = Math.SQRT1_2;
 const CAM_OFFSET = 10;
 const WATERLINE = new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.02);
+const GROUND_PLANE = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 /** Tile size on screen a battle opens with; large maps are then panned rather than shrunk to fit. */
 const DEFAULT_TILE_PX = 96;
+/** Target 30 FPS render cadence (32ms threshold aligns cleanly with 60Hz/120Hz rAF ticks without jitter). */
+const MIN_FRAME_INTERVAL_MS = 32;
 
 const RING_COLOR: Record<Faction, string> = { player: '#4aa3ff', ally: '#5cd65c', enemy: '#ff4d4d' };
 
 interface UnitSpriteRecord {
   group: THREE.Group;
+  body: THREE.Mesh;
   material: THREE.MeshStandardMaterial;
   ringMaterial: THREE.MeshBasicMaterial;
   lastFrame: 0 | 1;
@@ -51,11 +55,12 @@ export class HD2DBattleRenderer {
 
   private mapGroup = new THREE.Group();
   private overlayGroup = new THREE.Group();
+  private pathGroup = new THREE.Group();
   private unitGroup = new THREE.Group();
   private fxGroup = new THREE.Group();
   private atmosGroup = new THREE.Group();
   private cursorGroup = new THREE.Group();
-  private escapeBeacon: THREE.Group | null = null;
+  private escapeBeacons: THREE.Group[] = [];
 
   /** Built once from the first state; a battle never changes its map. */
   private diorama: Diorama | null = null;
@@ -63,8 +68,22 @@ export class HD2DBattleRenderer {
   private mapW = 0;
   private mapH = 0;
 
+  /** Logical CSS pixel viewport size & current DPR (cached to skip no-op resizes). */
+  private viewW = 0;
+  private viewH = 0;
+  private viewDpr = 1;
+
   private raycaster = new THREE.Raycaster();
   private pointerNdc = new THREE.Vector2();
+  private inputAbort = new AbortController();
+
+  // Reusable scratch buffers to eliminate per-frame GC allocations
+  private scratchVec3 = new THREE.Vector3();
+  private scratchVec3B = new THREE.Vector3();
+  private scratchVec2 = new THREE.Vector2();
+  private scratchHit = new THREE.Vector3();
+  private anchors = new Map<string, ScreenPoint>();
+  private seeThrough = new Set<string>();
 
   private targetZoom = 1;
   /** Map point (x, z) in the middle of the view, and where it is easing to. */
@@ -73,14 +92,20 @@ export class HD2DBattleRenderer {
 
   private state: BattleRenderState | null = null;
   private rafId = 0;
+  private lastFrameTime = 0;
+  private disposed = false;
+
   private minimap: Minimap | null = null;
-  private nextPhoto = 0;
+  private minimapDirty = true;
+  private nextMinimapPhotoAllowed = 0;
+
   private floatingTexts: Array<Omit<FloatingText, 'id'>> = [];
   private effects: ActiveEffect[] = [];
   private movingAnim: MovingSpriteAnim | null = null;
   private shakeUntil = 0;
   private shakeStrength = 0;
   private lastHighlightSignature = '';
+  private lastPathSignature = '';
   private resizeObserver: ResizeObserver;
 
   private onTileClick: (pt: GridPoint, touch: boolean) => void;
@@ -141,18 +166,20 @@ export class HD2DBattleRenderer {
     this.scene.fog = new THREE.FogExp2('#38303b', 0.016);
 
     this.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.5, 110);
-    this.scene.add(this.mapGroup, this.overlayGroup, this.unitGroup, this.fxGroup, this.atmosGroup);
+    this.scene.add(
+      this.mapGroup,
+      this.overlayGroup,
+      this.pathGroup,
+      this.unitGroup,
+      this.fxGroup,
+      this.atmosGroup,
+    );
 
     // Post-processing: Render -> UnrealBloom -> light rays and colour grading
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
 
-    this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(initW, initH),
-      0.22,
-      0.5,
-      1.1,
-    );
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(initW, initH), 0.22, 0.5, 1.1);
     this.composer.addPass(this.bloomPass);
 
     this.hd2dPass = new ShaderPass(HD2DPostShader);
@@ -163,6 +190,7 @@ export class HD2DBattleRenderer {
 
     this.resize(initW, initH);
     this.resizeObserver = new ResizeObserver((entries) => {
+      if (this.disposed) return;
       for (const entry of entries) {
         const w = Math.max(320, Math.floor(entry.contentRect.width));
         const h = Math.max(240, Math.floor(entry.contentRect.height));
@@ -175,19 +203,33 @@ export class HD2DBattleRenderer {
   }
 
   private resize(w: number, h: number) {
+    if (this.disposed) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (w === this.viewW && h === this.viewH && dpr === this.viewDpr) return;
+    this.viewW = w;
+    this.viewH = h;
+    this.viewDpr = dpr;
+
+    this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h, false);
+    this.composer.setPixelRatio(dpr);
     this.composer.setSize(w, h);
-    this.bloomPass.setSize(w, h);
-    this.overlayCanvas.width = w;
-    this.overlayCanvas.height = h;
+
+    // Crisp HiDPI HUD overlay backing store with logical CSS pixel coordinates
+    this.overlayCanvas.width = Math.round(w * dpr);
+    this.overlayCanvas.height = Math.round(h * dpr);
+    this.overlayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
     this.fitCamera();
+    this.minimapDirty = true;
   }
 
   /** Fits the whole map on screen as square tiles, with room for tall props above and the control bar below. */
   private fitCamera() {
+    if (this.viewW <= 0 || this.viewH <= 0) return;
     const top = this.mapH / 2 + 1;
     const bottom = this.mapH / 2 + 1.2;
-    const aspect = this.overlayCanvas.width / this.overlayCanvas.height;
+    const aspect = this.viewW / this.viewH;
     const spare = Math.max(0, (this.mapW + 0.4) / aspect - top - bottom) / 2;
     const halfW = ((top + bottom + 2 * spare) * aspect) / 2;
     this.camera.left = -halfW;
@@ -206,15 +248,18 @@ export class HD2DBattleRenderer {
   }
 
   attachMinimap(canvas: HTMLCanvasElement) {
+    this.minimap?.dispose();
     this.minimap = new Minimap(canvas, (x, y) => {
       this.targetPan.set((x - 0.5) * this.mapW, (y - 0.5) * this.mapH);
       this.clampPan();
     });
+    this.minimapDirty = true;
   }
 
-  /** Photographs the empty field for the small map. */
+  /** Photographs the empty field for the small map when dirty (asset load, prop change, resize). */
   private photographField() {
-    const groups = [this.unitGroup, this.overlayGroup, this.fxGroup, this.atmosGroup, this.cursorGroup];
+    if (!this.minimap || this.mapW <= 0 || this.mapH <= 0) return;
+    const groups = [this.unitGroup, this.overlayGroup, this.pathGroup, this.fxGroup, this.atmosGroup, this.cursorGroup];
     const zoom = this.camera.zoom;
     for (const g of groups) g.visible = false;
     this.camera.zoom = 1;
@@ -223,135 +268,205 @@ export class HD2DBattleRenderer {
     this.camera.lookAt(0, 0, 0);
     this.camera.updateMatrixWorld();
     this.composer.render();
-    const [a, b] = [-1, 1].map((k) => new THREE.Vector3((k * this.mapW) / 2, 0, (k * this.mapH) / 2).project(this.camera));
+
+    const a = this.scratchVec3.set(-this.mapW / 2, 0, -this.mapH / 2).project(this.camera);
+    const b = this.scratchVec3B.set(this.mapW / 2, 0, this.mapH / 2).project(this.camera);
     const { width, height } = this.webglCanvas;
-    this.minimap!.paintField(this.webglCanvas, ((a.x + 1) / 2) * width, ((1 - a.y) / 2) * height, ((b.x - a.x) / 2) * width, ((a.y - b.y) / 2) * height);
+    this.minimap.paintField(
+      this.webglCanvas,
+      ((a.x + 1) / 2) * width,
+      ((1 - a.y) / 2) * height,
+      ((b.x - a.x) / 2) * width,
+      ((a.y - b.y) / 2) * height,
+    );
     for (const g of groups) g.visible = true;
     this.camera.zoom = zoom;
+    this.camera.updateProjectionMatrix();
   }
 
   private tilePx(zoom = this.camera.zoom): number {
-    return (this.overlayCanvas.width * zoom) / (this.camera.right - this.camera.left);
+    const span = this.camera.right - this.camera.left;
+    return span > 0 ? (this.viewW * zoom) / span : DEFAULT_TILE_PX;
   }
 
-  /** Half the visible area, in tiles. */
-  private viewHalf(zoom: number): THREE.Vector2 {
-    return new THREE.Vector2(this.overlayCanvas.width, this.overlayCanvas.height).divideScalar(2 * this.tilePx(zoom));
+  /** Half the visible area, in tiles (writes into `out`). */
+  private viewHalfInto(zoom: number, out: THREE.Vector2): THREE.Vector2 {
+    const denom = 2 * this.tilePx(zoom);
+    return out.set(this.viewW / denom, this.viewH / denom);
   }
 
   /** Scrolls just enough to show a tile with some room around it. */
   revealTile(pt: GridPoint) {
-    const { x, z } = this.gridToWorld(pt.x, pt.y);
-    const room = this.viewHalf(this.targetZoom).subScalar(2).max(new THREE.Vector2());
-    this.targetPan.x = THREE.MathUtils.clamp(this.targetPan.x, x - room.x, x + room.x);
-    this.targetPan.y = THREE.MathUtils.clamp(this.targetPan.y, z - room.y, z + room.y);
+    const world = this.gridToWorldInto(pt.x, pt.y, this.scratchVec3);
+    const half = this.viewHalfInto(this.targetZoom, this.scratchVec2);
+    const roomX = Math.max(0, half.x - 2);
+    const roomY = Math.max(0, half.y - 2);
+    this.targetPan.x = THREE.MathUtils.clamp(this.targetPan.x, world.x - roomX, world.x + roomX);
+    this.targetPan.y = THREE.MathUtils.clamp(this.targetPan.y, world.z - roomY, world.z + roomY);
   }
 
   /** Remembers where the camera looks; call the result to go back there. */
   holdView(): () => void {
     const view = this.targetPan.clone();
-    return () => void this.targetPan.copy(view);
+    return () => {
+      if (!this.disposed) this.targetPan.copy(view);
+    };
   }
 
   getTileScreenCoords(gx: number, gy: number): { clientX: number; clientY: number } | null {
     if (this.diorama?.tileHeights[gy]?.[gx] === undefined) return null;
-    const world = this.gridToWorld(gx, gy);
+    const world = this.gridToWorldInto(gx, gy, this.scratchVec3);
     world.y += 0.1;
-    const proj = world.project(this.camera);
+    world.project(this.camera);
     const rect = this.webglCanvas.getBoundingClientRect();
     return {
-      clientX: rect.left + (proj.x * 0.5 + 0.5) * rect.width,
-      clientY: rect.top + (-proj.y * 0.5 + 0.5) * rect.height,
+      clientX: rect.left + (world.x * 0.5 + 0.5) * rect.width,
+      clientY: rect.top + (-world.y * 0.5 + 0.5) * rect.height,
     };
   }
 
-  private gridToWorld(gx: number, gy: number): THREE.Vector3 {
+  private gridToWorldInto(gx: number, gy: number, out: THREE.Vector3): THREE.Vector3 {
     const h = this.diorama?.tileHeights[gy]?.[gx] ?? 0;
-    return new THREE.Vector3(gx - (this.mapW - 1) / 2, h, gy - (this.mapH - 1) / 2);
+    return out.set(gx - (this.mapW - 1) / 2, h, gy - (this.mapH - 1) / 2);
   }
 
+  /** O(1) ground-plane intersection for flat painted maps (avoids raycasting 400+ invisible tile meshes). */
   private pickTileAtEvent(e: MouseEvent): GridPoint | null {
+    if (!this.diorama || this.mapW <= 0 || this.mapH <= 0) return null;
     const rect = this.webglCanvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     this.pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.pointerNdc, this.camera);
-    const hits = this.raycaster.intersectObjects(this.diorama?.tilePickMeshes ?? [], false);
-    if (hits.length === 0) return null;
-    const data = hits[0].object.userData as { tx: number; ty: number };
-    return { x: data.tx, y: data.ty };
+    if (!this.raycaster.ray.intersectPlane(GROUND_PLANE, this.scratchHit)) return null;
+    const tx = Math.floor(this.scratchHit.x + this.mapW / 2);
+    const ty = Math.floor(this.scratchHit.z + this.mapH / 2);
+    if (tx < 0 || ty < 0 || tx >= this.mapW || ty >= this.mapH) return null;
+    return { x: tx, y: ty };
   }
 
   private bindInput() {
-    // Fingers (or the mouse button) held down on the map, and how far they have travelled
+    const { signal } = this.inputAbort;
     const held = new Map<number, { x: number; y: number }>();
     let dragged = 0;
     let touch = false;
-    this.webglCanvas.addEventListener('pointerdown', (e) => {
-      touch = e.pointerType !== 'mouse';
-      if (e.isPrimary) {
-        held.clear();
-        dragged = 0;
-      }
-      held.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    });
+    const dragThreshold = () => (touch ? 14 : 6);
+
+    this.webglCanvas.addEventListener(
+      'pointerdown',
+      (e) => {
+        touch = e.pointerType !== 'mouse';
+        if (e.isPrimary) {
+          held.clear();
+          dragged = 0;
+        }
+        held.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      },
+      { signal },
+    );
+
     const release = (e: PointerEvent) => held.delete(e.pointerId);
-    this.webglCanvas.addEventListener('pointerup', release);
-    this.webglCanvas.addEventListener('pointercancel', release);
-    this.webglCanvas.addEventListener('pointermove', (e) => {
-      const from = held.get(e.pointerId);
-      if (!from || !(e.buttons & 1)) return;
-      const [dx, dy] = [e.clientX - from.x, e.clientY - from.y];
-      const other = [...held].find(([id]) => id !== e.pointerId)?.[1];
-      held.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      dragged += Math.abs(dx) + Math.abs(dy);
-      if (other) {
-        dragged = Infinity; // lifting the fingers after a pinch is no tap
-        const before = Math.hypot(from.x - other.x, from.y - other.y);
-        const after = Math.hypot(e.clientX - other.x, e.clientY - other.y);
-        this.setZoom((this.targetZoom * after) / Math.max(1, before));
-        this.camera.zoom = this.targetZoom;
-      }
-      if (dragged < (touch ? 14 : 6)) return; // a shaky click is still a click
-      this.webglCanvas.setPointerCapture(e.pointerId);
-      // Two fingers each carry half of the movement
-      this.targetPan.x -= dx / this.tilePx() / held.size;
-      this.targetPan.y -= dy / this.tilePx() / held.size;
-      this.clampPan();
-      this.pan.copy(this.targetPan);
-    });
-    this.webglCanvas.addEventListener('mousemove', (e) => {
-      if (dragged >= 6 && e.buttons & 1) return;
-      this.onTileHover(this.pickTileAtEvent(e));
-    });
-    this.webglCanvas.addEventListener('mouseleave', () => {
-      this.onTileHover(null);
-    });
-    this.webglCanvas.addEventListener('click', (e) => {
-      if (dragged >= (touch ? 14 : 6)) return;
-      const pt = this.pickTileAtEvent(e);
-      if (pt) this.onTileClick(pt, touch);
-    });
-    this.webglCanvas.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      this.onRightClick();
-    });
+    this.webglCanvas.addEventListener('pointerup', release, { signal });
+    this.webglCanvas.addEventListener('pointercancel', release, { signal });
+    this.webglCanvas.addEventListener('lostpointercapture', release, { signal });
+
+    this.webglCanvas.addEventListener(
+      'pointermove',
+      (e) => {
+        const from = held.get(e.pointerId);
+        if (!from || !(e.buttons & 1)) return;
+        const dx = e.clientX - from.x;
+        const dy = e.clientY - from.y;
+        const other = [...held].find(([id]) => id !== e.pointerId)?.[1];
+        held.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        dragged += Math.abs(dx) + Math.abs(dy);
+        if (other) {
+          dragged = Infinity; // lifting the fingers after a pinch is no tap
+          const before = Math.hypot(from.x - other.x, from.y - other.y);
+          const after = Math.hypot(e.clientX - other.x, e.clientY - other.y);
+          this.setZoom((this.targetZoom * after) / Math.max(1, before));
+          this.camera.zoom = this.targetZoom;
+          this.camera.updateProjectionMatrix();
+        }
+        if (dragged < dragThreshold()) return; // a shaky click is still a click
+        if (!this.webglCanvas.hasPointerCapture(e.pointerId)) {
+          try {
+            this.webglCanvas.setPointerCapture(e.pointerId);
+          } catch {
+            // Ignore synthetic or non-capturable pointers
+          }
+        }
+        const scale = this.tilePx() * held.size;
+        this.targetPan.x -= dx / scale;
+        this.targetPan.y -= dy / scale;
+        this.clampPan();
+        this.pan.copy(this.targetPan);
+      },
+      { signal },
+    );
+
+    this.webglCanvas.addEventListener(
+      'mousemove',
+      (e) => {
+        if (dragged >= dragThreshold() && e.buttons & 1) return;
+        this.onTileHover(this.pickTileAtEvent(e));
+      },
+      { signal },
+    );
+
+    this.webglCanvas.addEventListener(
+      'mouseleave',
+      () => {
+        this.onTileHover(null);
+      },
+      { signal },
+    );
+
+    this.webglCanvas.addEventListener(
+      'click',
+      (e) => {
+        if (e.button !== 0 || dragged >= dragThreshold()) return;
+        const pt = this.pickTileAtEvent(e);
+        if (pt) this.onTileClick(pt, touch);
+      },
+      { signal },
+    );
+
+    this.webglCanvas.addEventListener(
+      'contextmenu',
+      (e) => {
+        e.preventDefault();
+        this.onRightClick();
+      },
+      { signal },
+    );
+
     this.webglCanvas.addEventListener(
       'wheel',
       (e) => {
         e.preventDefault();
         this.setZoom(this.targetZoom - e.deltaY * 0.001);
       },
-      { passive: false },
+      { passive: false, signal },
     );
   }
 
-  private buildMap({ grid, weather, paintedMap, units, scenery }: BattleRenderState) {
+  private buildMap({ grid, weather, units, scenery }: BattleRenderState) {
     this.mapH = grid.length;
     this.mapW = grid[0].length;
-    this.diorama = paintedMap
-      ? buildPaintedDiorama(this.scene, this.mapGroup, this.atmosGroup, grid, weather, scenery)
-      : buildDiorama(this.scene, this.mapGroup, this.atmosGroup, grid, weather);
+    const maxTexSize = this.renderer.capabilities.maxTextureSize || 4096;
+    this.diorama = buildPaintedDiorama(
+      this.scene,
+      this.mapGroup,
+      this.atmosGroup,
+      grid,
+      weather,
+      scenery,
+      maxTexSize,
+      () => {
+        if (!this.disposed) this.minimapDirty = true;
+      },
+    );
 
     const look = WEATHER_LOOK[weather];
     this.hd2dPass.uniforms.uRayColor.value.set(look.ray);
@@ -361,11 +476,13 @@ export class HD2DBattleRenderer {
     this.fitCamera();
     this.resetCamera();
     this.camera.zoom = this.targetZoom;
+    this.camera.updateProjectionMatrix();
     const lead = units.find((u) => u.faction === 'player');
     if (lead) this.revealTile(lead);
     this.clampPan();
     this.pan.copy(this.targetPan);
-    this.updateCamera();
+    this.updateCamera(0, performance.now());
+    this.minimapDirty = true;
   }
 
   private buildCursor() {
@@ -381,30 +498,45 @@ export class HD2DBattleRenderer {
   }
 
   setState(state: BattleRenderState) {
+    if (this.disposed) return;
     this.state = state;
     if (!this.diorama) this.buildMap(state);
-    this.diorama?.spikes?.forEach((mat, key) => {
-      const [x, y] = key.split(',').map(Number);
-      if (mat.userData.mist) {
-        mat.visible = state.grid[y][x] === 'mist';
-        return;
+
+    let propVisibilityChanged = false;
+    this.diorama?.spikes.forEach((mats, key) => {
+      const comma = key.indexOf(',');
+      const x = Number(key.slice(0, comma));
+      const y = Number(key.slice(comma + 1));
+      for (let i = 0; i < mats.length; i++) {
+        const mat = mats[i];
+        const nextVisible = mat.userData.mist
+          ? state.grid[y][x] === 'mist'
+          : state.grid[y][x] === 'barrier' ||
+            (!mat.userData.gate &&
+              (Boolean(state.actionTiles?.some((t) => t.x === x && t.y === y)) ||
+                Boolean(state.shownProps?.has(key))));
+        if (mat.visible !== nextVisible) {
+          mat.visible = nextVisible;
+          propVisibilityChanged = true;
+        }
       }
-      // Other opened props stay in view; a gate is gone once it is open
-      mat.visible = state.grid[y][x] === 'barrier' || !mat.userData.gate && (Boolean(state.actionTiles?.some((t) => t.x === x && t.y === y)) || Boolean(state.shownProps?.has(key)));
     });
+    if (propVisibilityChanged) this.minimapDirty = true;
+
     this.syncHighlights();
+    this.syncPreviewPath();
     this.syncUnits();
   }
 
   private syncHighlights() {
     if (!this.state) return;
-    const { moveTiles, attackTiles, strategyTiles, aoePreviewTiles, previewPath, escapeTile, actionTiles = [], dangerTiles } = this.state;
+    const { moveTiles, attackTiles, strategyTiles, aoePreviewTiles, escapeTile, actionTiles = [], dangerTiles } =
+      this.state;
     const sig = [
       [...moveTiles].join(';'),
       [...attackTiles].join(';'),
       [...strategyTiles].join(';'),
       [...aoePreviewTiles].join(';'),
-      previewPath.map((p) => `${p.x},${p.y}`).join(';'),
       escapeTile ? `${escapeTile.x},${escapeTile.y}` : '',
       actionTiles.map((t) => `${t.x},${t.y}`).join(' '),
       [...(dangerTiles ?? [])].join(' '),
@@ -414,18 +546,21 @@ export class HD2DBattleRenderer {
 
     disposeTree(this.overlayGroup);
     this.overlayGroup.clear();
-    this.escapeBeacon = null;
+    this.escapeBeacons = [];
 
+    // Share one PlaneGeometry and one MeshBasicMaterial per highlight layer
+    const quadGeo = new THREE.PlaneGeometry(0.92, 0.92).rotateX(-Math.PI / 2);
+    let usedQuad = false;
     const addTileQuads = (tiles: Set<string>, color: string, opacity: number, yBoost = 0.025) => {
+      if (tiles.size === 0) return;
+      usedQuad = true;
+      const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false });
       for (const key of tiles) {
-        const [tx, ty] = key.split(',').map(Number);
-        const pos = this.gridToWorld(tx, ty);
-        addMesh(
-          this.overlayGroup,
-          new THREE.PlaneGeometry(0.92, 0.92),
-          new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false }),
-          [pos.x, pos.y + yBoost, pos.z],
-        ).rotation.x = -Math.PI / 2;
+        const comma = key.indexOf(',');
+        const tx = Number(key.slice(0, comma));
+        const ty = Number(key.slice(comma + 1));
+        const pos = this.gridToWorldInto(tx, ty, this.scratchVec3);
+        addMesh(this.overlayGroup, quadGeo, mat, [pos.x, pos.y + yBoost, pos.z]);
       }
     };
     if (dangerTiles) addTileQuads(dangerTiles, '#ff5a1f', 0.4, 0.02);
@@ -433,46 +568,55 @@ export class HD2DBattleRenderer {
     addTileQuads(attackTiles, '#ff4742', 0.48);
     addTileQuads(strategyTiles, '#a855f7', 0.42);
     addTileQuads(aoePreviewTiles, '#ffd43b', 0.62, 0.04);
+    if (!usedQuad) quadGeo.dispose();
+
+    const beacons = [escapeTile, ...actionTiles].filter((b): b is GridPoint => Boolean(b));
+    if (beacons.length > 0) {
+      const ringGeo = new THREE.RingGeometry(0.32, 0.44, 24).rotateX(-Math.PI / 2);
+      const ringMat = new THREE.MeshBasicMaterial({ color: '#ffe066', side: THREE.DoubleSide });
+      const cylGeo = new THREE.CylinderGeometry(0.28, 0.34, 1.5, 16, 1, true);
+      const cylMat = new THREE.MeshBasicMaterial({
+        color: '#ffd43b',
+        transparent: true,
+        opacity: 0.24,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      for (const beacon of beacons) {
+        const pos = this.gridToWorldInto(beacon.x, beacon.y, this.scratchVec3);
+        const g = new THREE.Group();
+        addMesh(g, ringGeo, ringMat, [0, 0, 0]);
+        addMesh(g, cylGeo, cylMat, [0, 0.75, 0]);
+        g.position.set(pos.x, pos.y + 0.04, pos.z);
+        this.overlayGroup.add(g);
+        this.escapeBeacons.push(g);
+      }
+    }
+  }
+
+  /** Updates only the hover path line without rebuilding all move/attack/beacon tile highlights. */
+  private syncPreviewPath() {
+    if (!this.state) return;
+    const { previewPath } = this.state;
+    const sig = previewPath.map((p) => `${p.x},${p.y}`).join(';');
+    if (sig === this.lastPathSignature) return;
+    this.lastPathSignature = sig;
+
+    disposeTree(this.pathGroup);
+    this.pathGroup.clear();
 
     if (previewPath.length > 1) {
       const pts = previewPath.map((pt) => {
-        const w = this.gridToWorld(pt.x, pt.y);
+        const w = this.gridToWorldInto(pt.x, pt.y, new THREE.Vector3());
         w.y += 0.12;
         return w;
       });
-      this.overlayGroup.add(
+      this.pathGroup.add(
         new THREE.Line(
           new THREE.BufferGeometry().setFromPoints(pts),
           new THREE.LineBasicMaterial({ color: '#ffe566' }),
         ),
       );
-    }
-
-    for (const beacon of [escapeTile, ...actionTiles]) {
-      if (!beacon) continue;
-      const pos = this.gridToWorld(beacon.x, beacon.y);
-      const g = new THREE.Group();
-      addMesh(
-        g,
-        new THREE.RingGeometry(0.32, 0.44, 24),
-        new THREE.MeshBasicMaterial({ color: '#ffe066', side: THREE.DoubleSide }),
-        [0, 0, 0],
-      ).rotation.x = -Math.PI / 2;
-      addMesh(
-        g,
-        new THREE.CylinderGeometry(0.28, 0.34, 1.5, 16, 1, true),
-        new THREE.MeshBasicMaterial({
-          color: '#ffd43b',
-          transparent: true,
-          opacity: 0.24,
-          side: THREE.DoubleSide,
-          depthWrite: false,
-        }),
-        [0, 0.75, 0],
-      );
-      g.position.set(pos.x, pos.y + 0.04, pos.z);
-      this.overlayGroup.add(g);
-      this.escapeBeacon = g;
     }
   }
 
@@ -492,8 +636,7 @@ export class HD2DBattleRenderer {
 
       const swimming = Boolean(unit.afloat && this.state.grid[unit.y][unit.x] === 'water');
       const inBoat = swimming && Boolean(unit.isBoss);
-      const [body] = rec.group.children;
-      body.position.y = getUnitPlaneSize(unit)[1] / 2 - 0.04 - (swimming && !inBoat ? 0.62 : 0);
+      rec.body.position.y = getUnitPlaneSize(unit)[1] / 2 - 0.04 - (swimming && !inBoat ? 0.62 : 0);
       rec.material.clippingPlanes = swimming && !inBoat ? [WATERLINE] : null;
       let boat = rec.group.getObjectByName('boat');
       if (inBoat && !boat) {
@@ -523,7 +666,7 @@ export class HD2DBattleRenderer {
   private createUnitRecord(unit: BattleUnit): UnitSpriteRecord {
     const group = new THREE.Group();
     const lastFlipX = unit.facing === 'left';
-    const tex = getHD2DUnitTexture(unit, 0, lastFlipX);
+    const tex = getHD2DUnitTexture(unit, 0);
     const material = new THREE.MeshStandardMaterial({
       map: tex,
       emissiveMap: tex,
@@ -535,7 +678,8 @@ export class HD2DBattleRenderer {
       metalness: 0.02,
     });
     const [planeW, planeH] = getUnitPlaneSize(unit);
-    addMesh(group, new THREE.PlaneGeometry(planeW, planeH), material, [0, planeH / 2 - 0.04, 0], 'c');
+    const body = addMesh(group, new THREE.PlaneGeometry(planeW, planeH), material, [0, planeH / 2 - 0.04, 0], 'c');
+    body.scale.x = lastFlipX ? -1 : 1;
 
     // Soft contact shadow under the boots
     addMesh(
@@ -549,25 +693,51 @@ export class HD2DBattleRenderer {
     addMesh(group, new THREE.RingGeometry(0.34, 0.42, 24), ringMaterial, [0, 0.028, 0]).rotation.x = -Math.PI / 2;
 
     this.unitGroup.add(group);
-    return { group, material, ringMaterial, lastFrame: 0, lastFlipX };
+    return { group, body, material, ringMaterial, lastFrame: 0, lastFlipX };
   }
 
   start() {
-    if (this.rafId) return;
+    if (this.rafId || this.disposed) return;
+    this.lastFrameTime = 0;
     const loop = (now: number) => {
-      this.renderFrame(now);
+      if (this.disposed) return;
       this.rafId = requestAnimationFrame(loop);
+      if (document.hidden) return;
+      if (this.lastFrameTime > 0 && now - this.lastFrameTime < MIN_FRAME_INTERVAL_MS) return;
+      this.renderFrame(now);
     };
     this.rafId = requestAnimationFrame(loop);
   }
 
   stop() {
+    if (this.disposed) return;
+    this.disposed = true;
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);
       this.rafId = 0;
     }
+    this.inputAbort.abort();
     this.resizeObserver.disconnect();
+    this.minimap?.dispose();
+    this.minimap = null;
+
+    if (this.movingAnim) {
+      const pending = this.movingAnim;
+      this.movingAnim = null;
+      pending.resolve();
+    }
+
     disposeTree(this.scene);
+    this.scene.clear();
+    this.unitRecords.clear();
+    this.effects.length = 0;
+    this.floatingTexts.length = 0;
+    this.escapeBeacons.length = 0;
+    this.anchors.clear();
+    this.seeThrough.clear();
+    this.diorama = null;
+    this.state = null;
+
     releaseHD2DTextures();
     this.bloomPass.dispose();
     this.hd2dPass.dispose();
@@ -578,6 +748,7 @@ export class HD2DBattleRenderer {
   }
 
   spawnFloatingText(tx: number, ty: number, text: string, color = '#fff', scale = 1) {
+    if (this.disposed) return;
     this.floatingTexts.push({
       x: tx,
       y: ty,
@@ -590,25 +761,28 @@ export class HD2DBattleRenderer {
   }
 
   spawnEffect(kind: EffectKind, fromTile: GridPoint, toTile: GridPoint, duration = 480) {
+    if (this.disposed) return;
     this.revealTile(toTile);
-    const fx = createEffect(
-      kind,
-      this.gridToWorld(fromTile.x, fromTile.y),
-      this.gridToWorld(toTile.x, toTile.y),
-      performance.now(),
-      duration,
-    );
+    const from = this.gridToWorldInto(fromTile.x, fromTile.y, new THREE.Vector3());
+    const to = this.gridToWorldInto(toTile.x, toTile.y, new THREE.Vector3());
+    const fx = createEffect(kind, from, to, performance.now(), duration);
     this.fxGroup.add(fx.group);
     this.effects.push(fx);
   }
 
   triggerShake(strength = 6, durationMs = 240) {
+    if (this.disposed) return;
     this.shakeStrength = strength * 0.03;
     this.shakeUntil = performance.now() + durationMs;
   }
 
   animateMove(unitUid: string, path: GridPoint[], msPerTile = 85): Promise<void> {
-    if (path.length <= 1) return Promise.resolve();
+    if (this.disposed || path.length <= 1) return Promise.resolve();
+    if (this.movingAnim) {
+      const prev = this.movingAnim;
+      this.movingAnim = null;
+      prev.resolve();
+    }
     this.revealTile(path[path.length - 1]);
     return new Promise((resolve) => {
       this.movingAnim = {
@@ -623,20 +797,29 @@ export class HD2DBattleRenderer {
 
   /** Keeps the view on the map. */
   private clampPan() {
-    const half = this.viewHalf(this.targetZoom);
+    const half = this.viewHalfInto(this.targetZoom, this.scratchVec2);
     const maxX = Math.max(0, (this.mapW + 0.4) / 2 - half.x);
     const maxY = Math.max(0, (this.mapH + 2.2) / 2 - half.y);
     this.targetPan.x = THREE.MathUtils.clamp(this.targetPan.x, -maxX, maxX);
     this.targetPan.y = THREE.MathUtils.clamp(this.targetPan.y, -maxY, maxY);
   }
 
-  private updateCamera() {
-    this.camera.zoom += (this.targetZoom - this.camera.zoom) * 0.12;
-    this.clampPan();
-    this.pan.lerp(this.targetPan, 0.12);
-    this.camera.updateProjectionMatrix();
+  private updateCamera(dt: number, now: number) {
+    // Frame-rate-independent damping equivalent to 0.12 per 60fps frame
+    const alpha = dt > 0 ? 1 - Math.exp(-7.67 * dt) : 1;
+    const zoomDiff = this.targetZoom - this.camera.zoom;
+    if (Math.abs(zoomDiff) > 1e-4) {
+      this.camera.zoom += zoomDiff * alpha;
+      this.camera.updateProjectionMatrix();
+    } else if (zoomDiff !== 0) {
+      this.camera.zoom = this.targetZoom;
+      this.camera.updateProjectionMatrix();
+    }
 
-    const shaking = performance.now() < this.shakeUntil;
+    this.clampPan();
+    this.pan.lerp(this.targetPan, alpha);
+
+    const shaking = now < this.shakeUntil;
     const shakeX = shaking ? (Math.random() - 0.5) * this.shakeStrength : 0;
     const shakeY = shaking ? (Math.random() - 0.5) * this.shakeStrength : 0;
 
@@ -645,106 +828,114 @@ export class HD2DBattleRenderer {
   }
 
   private renderFrame(now: number) {
-    if (!this.state || !this.diorama) return;
-    // Pictures load late and events change the field, so the photograph is retaken now and then
-    if (this.minimap && now > this.nextPhoto) {
-      this.nextPhoto = now + 2000;
+    if (this.disposed || !this.state || !this.diorama) return;
+    const dt = this.lastFrameTime > 0 ? Math.min(0.067, Math.max(0, (now - this.lastFrameTime) / 1000)) : 1 / 30;
+    this.lastFrameTime = now;
+
+    if (this.minimap && this.minimapDirty && now >= this.nextMinimapPhotoAllowed) {
+      this.minimapDirty = false;
+      this.nextMinimapPhotoAllowed = now + 220;
       this.photographField();
     }
-    this.updateCamera();
-    this.animateScenery(this.diorama, now);
+
+    this.updateCamera(dt, now);
+    this.animateScenery(this.diorama, now, dt);
     this.updateCursor(this.state.hoverTile, now);
-    const anchors = this.updateUnits(this.state.units, now);
-    this.effects = this.effects.filter((fx) => {
-      const active = updateEffect(fx, now);
-      if (!active) {
-        disposeTree(fx.group);
-        this.fxGroup.remove(fx.group);
+    this.updateUnits(this.state.units, now);
+
+    // Compact active effects in-place without allocating a new array every frame
+    if (this.effects.length > 0) {
+      let write = 0;
+      for (let i = 0; i < this.effects.length; i++) {
+        const fx = this.effects[i];
+        if (updateEffect(fx, now)) {
+          this.effects[write++] = fx;
+        } else {
+          disposeTree(fx.group);
+          this.fxGroup.remove(fx.group);
+        }
       }
-      return active;
-    });
+      this.effects.length = write;
+    }
 
     this.composer.render();
-    this.drawHud(this.state.units, anchors, now);
-    const half = this.viewHalf(this.camera.zoom);
-    this.minimap?.draw({
-      mapW: this.mapW,
-      mapH: this.mapH,
-      view: { x: this.mapW / 2 + this.pan.x - half.x, y: this.mapH / 2 + this.pan.y - half.y, w: half.x * 2, h: half.y * 2 },
-      units: this.state.units,
-      selectedUid: this.state.selectedUnitUid,
-    });
+    this.drawHud(this.state.units, now);
+
+    if (this.minimap) {
+      const half = this.viewHalfInto(this.camera.zoom, this.scratchVec2);
+      this.minimap.draw({
+        mapW: this.mapW,
+        mapH: this.mapH,
+        view: {
+          x: this.mapW / 2 + this.pan.x - half.x,
+          y: this.mapH / 2 + this.pan.y - half.y,
+          w: half.x * 2,
+          h: half.y * 2,
+        },
+        units: this.state.units,
+        selectedUid: this.state.selectedUnitUid,
+      });
+    }
   }
 
-  private animateScenery(diorama: Diorama, now: number) {
+  private animateScenery(diorama: Diorama, now: number, dt: number) {
     const tSec = now * 0.001;
     this.hd2dPass.uniforms.uTime.value = tSec;
     if (diorama.water) diorama.water.uniforms.uTime.value = tSec;
-    if (this.escapeBeacon) this.escapeBeacon.rotation.y = tSec * 1.5;
-
-    for (const torch of diorama.torches) {
-      const flicker = Math.sin(now * 0.01 + torch.phase) * 0.35 + Math.sin(now * 0.022 + torch.phase) * 0.2;
-      torch.light.intensity = torch.baseIntensity + flicker;
-      torch.flame.scale.setScalar(0.94 + flicker * 0.14);
+    for (let i = 0; i < this.escapeBeacons.length; i++) {
+      this.escapeBeacons[i].rotation.y = tSec * 1.5;
     }
-
-    const halfW = this.mapW * 0.65;
-    const halfH = this.mapH * 0.65;
-    for (const { mesh, vel } of diorama.particles) {
-      const p = mesh.position.add(vel);
-      if (p.y < -0.2) p.y = 4.6;
-      if (p.y > 4.8) p.y = 0.3;
-      if (p.x > halfW) p.x = -halfW;
-      if (p.x < -halfW) p.x = halfW;
-      if (p.z > halfH) p.z = -halfH;
-      if (p.z < -halfH) p.z = halfH;
-    }
+    updateParticles(diorama.particles, dt * 60);
   }
 
   private updateCursor(tile: GridPoint | null, now: number) {
     this.cursorGroup.visible = tile !== null;
     if (!tile) return;
-    const pos = this.gridToWorld(tile.x, tile.y);
+    const pos = this.gridToWorldInto(tile.x, tile.y, this.scratchVec3);
     this.cursorGroup.position.set(pos.x, pos.y + 0.03 + Math.sin(now * 0.008) * 0.025, pos.z);
   }
 
-  /** Moves and animates unit sprites; returns where each unit's feet land on the overlay canvas. */
-  private updateUnits(units: BattleUnit[], now: number): Map<string, ScreenPoint> {
-    const anchors = new Map<string, ScreenPoint>();
-    const seeThrough = new Set<string>();
+  /** Moves and animates unit sprites; populates `this.anchors` with screen positions for HUD bars. */
+  private updateUnits(units: BattleUnit[], now: number) {
+    this.anchors.clear();
+    this.seeThrough.clear();
     const idleFrame: 0 | 1 = Math.floor(now / 360) % 2 === 0 ? 0 : 1;
 
-    for (const unit of units) {
+    for (let i = 0; i < units.length; i++) {
+      const unit = units[i];
       const rec = this.unitRecords.get(unit.uid);
       if (!unit.alive || !rec) continue;
 
-      const pos = this.unitPosition(unit, now);
+      const pos = this.unitPositionInto(unit, now, this.scratchVec3);
       rec.group.position.copy(pos);
+
       // The unit's own tile, and the one between it and the camera
       const tx = Math.round(pos.x + (this.mapW - 1) / 2);
       const ty = Math.round(pos.z + (this.mapH - 1) / 2);
-      seeThrough.add(`${tx},${ty}`);
-      seeThrough.add(`${tx},${ty + 1}`);
+      this.seeThrough.add(`${tx},${ty}`);
+      this.seeThrough.add(`${tx},${ty + 1}`);
 
       const frame = unit.acted && unit.faction === 'player' ? 0 : idleFrame;
-      const flipX = unit.facing === 'left';
-      if (rec.lastFrame !== frame || rec.lastFlipX !== flipX) {
+      if (rec.lastFrame !== frame) {
         rec.lastFrame = frame;
+        rec.material.map = rec.material.emissiveMap = getHD2DUnitTexture(unit, frame);
+      }
+      const flipX = unit.facing === 'left';
+      if (rec.lastFlipX !== flipX) {
         rec.lastFlipX = flipX;
-        rec.material.map = rec.material.emissiveMap = getHD2DUnitTexture(unit, frame, flipX);
+        rec.body.scale.x = flipX ? -1 : 1;
       }
 
       pos.y += 0.04;
-      anchors.set(unit.uid, this.toOverlay(pos));
+      this.anchors.set(unit.uid, this.toOverlay(pos));
     }
-    this.diorama?.treeMats.forEach((mats, key) => fadeTrees(mats, seeThrough.has(key)));
-    return anchors;
+    this.diorama?.treeMats.forEach((mats, key) => fadeTrees(mats, this.seeThrough.has(key)));
   }
 
   /** World position of a unit, following its hop animation while it moves. */
-  private unitPosition(unit: BattleUnit, now: number): THREE.Vector3 {
+  private unitPositionInto(unit: BattleUnit, now: number, out: THREE.Vector3): THREE.Vector3 {
     const anim = this.movingAnim;
-    if (anim?.unitUid !== unit.uid) return this.gridToWorld(unit.x, unit.y);
+    if (anim?.unitUid !== unit.uid) return this.gridToWorldInto(unit.x, unit.y, out);
 
     const progress = Math.max(0, now - anim.startedAt) / anim.msPerTile;
     const lastSeg = anim.path.length - 1;
@@ -753,40 +944,50 @@ export class HD2DBattleRenderer {
       anim.resolve();
       // unit.x/y are only updated after resolve(), so hold the destination for this frame.
       const end = anim.path[lastSeg];
-      return this.gridToWorld(end.x, end.y);
+      return this.gridToWorldInto(end.x, end.y, out);
     }
     const seg = Math.floor(progress);
     const t = progress - seg;
     const a = anim.path[seg];
     const b = anim.path[seg + 1];
-    const pos = this.gridToWorld(a.x, a.y).lerp(this.gridToWorld(b.x, b.y), t);
-    pos.y += Math.sin(t * Math.PI) * 0.25;
-    return pos;
+    this.gridToWorldInto(a.x, a.y, out);
+    this.gridToWorldInto(b.x, b.y, this.scratchVec3B);
+    out.lerp(this.scratchVec3B, t);
+    out.y += Math.sin(t * Math.PI) * 0.25;
+    return out;
   }
 
-  /** Projects a world position (mutating it) to overlay-canvas pixels. */
+  /** Projects a world position (mutating it) to logical CSS pixels on the overlay canvas. */
   private toOverlay(world: THREE.Vector3): ScreenPoint {
     world.project(this.camera);
     return {
-      sx: (world.x * 0.5 + 0.5) * this.overlayCanvas.width,
-      sy: (-world.y * 0.5 + 0.5) * this.overlayCanvas.height,
+      sx: (world.x * 0.5 + 0.5) * this.viewW,
+      sy: (-world.y * 0.5 + 0.5) * this.viewH,
     };
   }
 
-  private drawHud(units: BattleUnit[], anchors: Map<string, ScreenPoint>, now: number) {
+  private drawHud(units: BattleUnit[], now: number) {
     const ctx = this.overlayCtx;
-    ctx.clearRect(0, 0, this.overlayCanvas.width, this.overlayCanvas.height);
-    for (const unit of units) {
-      const anchor = anchors.get(unit.uid);
+    ctx.clearRect(0, 0, this.viewW, this.viewH);
+    for (let i = 0; i < units.length; i++) {
+      const unit = units[i];
+      const anchor = this.anchors.get(unit.uid);
       if (anchor) drawUnitHud(ctx, unit, anchor);
     }
 
-    this.floatingTexts = this.floatingTexts.filter((ft) => now - ft.bornAt < ft.duration);
-    for (const ft of this.floatingTexts) {
-      const world = this.gridToWorld(ft.x, ft.y);
-      world.y += 1.25;
-      const t = Math.max(0, (now - ft.bornAt) / ft.duration);
-      drawFloatingText(ctx, ft, t, this.toOverlay(world));
+    if (this.floatingTexts.length > 0) {
+      let write = 0;
+      for (let i = 0; i < this.floatingTexts.length; i++) {
+        const ft = this.floatingTexts[i];
+        if (now - ft.bornAt < ft.duration) {
+          this.floatingTexts[write++] = ft;
+          const world = this.gridToWorldInto(ft.x, ft.y, this.scratchVec3);
+          world.y += 1.25;
+          const t = Math.max(0, (now - ft.bornAt) / ft.duration);
+          drawFloatingText(ctx, ft, t, this.toOverlay(world));
+        }
+      }
+      this.floatingTexts.length = write;
     }
   }
 }

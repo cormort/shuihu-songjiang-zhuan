@@ -22,6 +22,24 @@ export function getUnitAt(units: BattleUnit[], x: number, y: number): BattleUnit
   return units.find((u) => u.alive && u.x === x && u.y === y);
 }
 
+export interface ReachableNode {
+  cost: number;
+  parent: GridPoint | null;
+}
+
+/**
+ * Keeps the unpruned Dijkstra parent map (including pass-through ally tiles) for each
+ * returned reachable-tile map so `reconstructPath()` never truncates paths that cross allies.
+ */
+const FULL_PATH_NODES = new WeakMap<Map<string, ReachableNode>, Map<string, ReachableNode>>();
+
+const DIRS: readonly { dx: number; dy: number }[] = [
+  { dx: 0, dy: -1 },
+  { dx: 0, dy: 1 },
+  { dx: -1, dy: 0 },
+  { dx: 1, dy: 0 },
+];
+
 /**
  * Computes all reachable tiles for a unit using Dijkstra with classic SRPG ZOC:
  * - Can pass through allies, cannot stop on occupied tiles.
@@ -33,139 +51,173 @@ export function computeReachableTiles(
   moveRange: number,
   grid: TerrainType[][],
   units: BattleUnit[],
-): Map<string, { cost: number; parent: GridPoint | null }> {
+): Map<string, ReachableNode> {
   const height = grid.length;
   const width = grid[0].length;
-  const key = (x: number, y: number) => `${x},${y}`;
+  const total = width * height;
+  const startIdx = unit.y * width + unit.x;
 
-  const best = new Map<string, { cost: number; parent: GridPoint | null }>();
-  best.set(key(unit.x, unit.y), { cost: 0, parent: null });
+  // Spatial lookup table for O(1) occupancy and ZOC checks
+  const unitGrid = new Array<BattleUnit | undefined>(total);
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (u.alive && u.x >= 0 && u.y >= 0 && u.x < width && u.y < height) {
+      unitGrid[u.y * width + u.x] = u;
+    }
+  }
 
-  const queue: Array<{ x: number; y: number; cost: number }> = [{ x: unit.x, y: unit.y, cost: 0 }];
-  const dirs = [
-    { dx: 0, dy: -1 },
-    { dx: 0, dy: 1 },
-    { dx: -1, dy: 0 },
-    { dx: 1, dy: 0 },
-  ];
+  const bestCost = new Float64Array(total);
+  bestCost.fill(Infinity);
+  const parentIdx = new Int32Array(total);
+  parentIdx.fill(-1);
+
+  bestCost[startIdx] = 0;
+
+  // Tiles in the order first reached. The AI takes the first of equally good tiles, so this order
+  // is part of the game's balance: near tiles must come before far ones.
+  const found: number[] = [startIdx];
+  // One first-in-first-out queue per cost (all step costs are whole numbers)
+  const queues: number[][] = [[startIdx]];
 
   const hasAdjacentEnemy = (x: number, y: number): boolean => {
-    for (const d of dirs) {
-      const occupant = getUnitAt(units, x + d.dx, y + d.dy);
+    for (let i = 0; i < 4; i++) {
+      const nx = x + DIRS[i].dx;
+      const ny = y + DIRS[i].dy;
+      if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+      const occupant = unitGrid[ny * width + nx];
       if (occupant && blocks(unit, occupant)) return true;
     }
     return false;
   };
 
-  while (queue.length > 0) {
-    queue.sort((a, b) => a.cost - b.cost);
-    const cur = queue.shift()!;
-    const curKey = key(cur.x, cur.y);
-    const curBest = best.get(curKey);
-    if (!curBest || cur.cost > curBest.cost) continue;
+  for (let curCost = 0; curCost < queues.length; curCost++) for (const curIdx of queues[curCost] ?? []) {
+    if (curCost > bestCost[curIdx]) continue;
+
+    const cx = curIdx % width;
+    const cy = (curIdx - cx) / width;
 
     // ZOC check: if we moved onto a tile adjacent to an enemy, stop expanding from it
-    if ((cur.x !== unit.x || cur.y !== unit.y) && hasAdjacentEnemy(cur.x, cur.y)) {
+    if (curIdx !== startIdx && hasAdjacentEnemy(cx, cy)) {
       continue;
     }
 
-    for (const d of dirs) {
-      const nx = cur.x + d.dx;
-      const ny = cur.y + d.dy;
+    for (let i = 0; i < 4; i++) {
+      const nx = cx + DIRS[i].dx;
+      const ny = cy + DIRS[i].dy;
       if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
 
       const terrain = TERRAIN_DATA[grid[ny][nx]];
       const swims = unit.afloat && terrain.type === 'water';
       if (!terrain.passable && !swims) continue;
 
-      const occupant = getUnitAt(units, nx, ny);
+      const nIdx = ny * width + nx;
+      const occupant = unitGrid[nIdx];
       if (occupant && blocks(unit, occupant)) continue;
 
       const stepCost = swims ? (unit.isBoss ? 2 : 1) : (terrain.moveCost[unit.classId] ?? 1); // a rowing boat is slower than a swimmer
       if (stepCost >= 99) continue;
 
-      const newCost = cur.cost + stepCost;
+      const newCost = curCost + stepCost;
       if (newCost > moveRange) continue;
 
-      const nKey = key(nx, ny);
-      const prev = best.get(nKey);
-      if (!prev || newCost < prev.cost) {
-        best.set(nKey, { cost: newCost, parent: { x: cur.x, y: cur.y } });
-        queue.push({ x: nx, y: ny, cost: newCost });
+      if (newCost < bestCost[nIdx]) {
+        if (bestCost[nIdx] === Infinity) found.push(nIdx);
+        bestCost[nIdx] = newCost;
+        parentIdx[nIdx] = curIdx;
+        (queues[newCost] ??= []).push(nIdx);
       }
     }
   }
 
-  // Remove tiles occupied by friendly units (except self) so unit cannot end turn on top of ally
-  for (const u of units) {
-    if (u.alive && u.uid !== unit.uid) {
-      best.delete(key(u.x, u.y));
+  const allNodes = new Map<string, ReachableNode>();
+  const stoppable = new Map<string, ReachableNode>();
+
+  for (const idx of found) {
+    const cost = bestCost[idx];
+    const x = idx % width;
+    const y = (idx - x) / width;
+    const pIdx = parentIdx[idx];
+    const parent: GridPoint | null =
+      pIdx >= 0 ? { x: pIdx % width, y: Math.floor(pIdx / width) } : null;
+    const k = `${x},${y}`;
+    const node: ReachableNode = { cost, parent };
+    allNodes.set(k, node);
+
+    const occupant = unitGrid[idx];
+    if (!occupant || occupant.uid === unit.uid) {
+      stoppable.set(k, node);
     }
   }
 
-  return best;
+  FULL_PATH_NODES.set(stoppable, allNodes);
+  return stoppable;
 }
 
 export function reconstructPath(
-  reachable: Map<string, { cost: number; parent: GridPoint | null }>,
+  reachable: Map<string, ReachableNode>,
   targetX: number,
   targetY: number,
 ): GridPoint[] {
+  const nodes = FULL_PATH_NODES.get(reachable) ?? reachable;
   const path: GridPoint[] = [];
   let cur: GridPoint | null = { x: targetX, y: targetY };
-  while (cur) {
+  let guard = nodes.size + 2;
+  while (cur && guard-- > 0) {
     path.push(cur);
-    const entry = reachable.get(`${cur.x},${cur.y}`);
+    const entry = nodes.get(`${cur.x},${cur.y}`);
     cur = entry ? entry.parent : null;
   }
   path.reverse();
   return path;
 }
 
-export function getAttackOffsets(pattern: AttackPattern): GridPoint[] {
+const CROSS_OFFSETS: readonly GridPoint[] = [
+  { x: 0, y: -1 },
+  { x: 0, y: 1 },
+  { x: -1, y: 0 },
+  { x: 1, y: 0 },
+];
+
+const EIGHT_OFFSETS: readonly GridPoint[] = [
+  ...CROSS_OFFSETS,
+  { x: -1, y: -1 },
+  { x: 1, y: -1 },
+  { x: -1, y: 1 },
+  { x: 1, y: 1 },
+];
+
+const LONG_SPEAR_OFFSETS: readonly GridPoint[] = [
+  ...CROSS_OFFSETS,
+  { x: 0, y: -2 },
+  { x: 0, y: 2 },
+  { x: -2, y: 0 },
+  { x: 2, y: 0 },
+];
+
+const ARCHER_OFFSETS: readonly GridPoint[] = (() => {
+  // Classic Cao Cao Zhuan bowman diamond (distance 2..3, not adjacent)
+  const pts: GridPoint[] = [];
+  for (let dy = -3; dy <= 3; dy++) {
+    for (let dx = -3; dx <= 3; dx++) {
+      const dist = Math.abs(dx) + Math.abs(dy);
+      if (dist >= 2 && dist <= 3) {
+        pts.push({ x: dx, y: dy });
+      }
+    }
+  }
+  return pts;
+})();
+
+export function getAttackOffsets(pattern: AttackPattern): readonly GridPoint[] {
   switch (pattern) {
     case 'cross':
-      return [
-        { x: 0, y: -1 },
-        { x: 0, y: 1 },
-        { x: -1, y: 0 },
-        { x: 1, y: 0 },
-      ];
+      return CROSS_OFFSETS;
     case 'eight':
-      return [
-        { x: 0, y: -1 },
-        { x: 0, y: 1 },
-        { x: -1, y: 0 },
-        { x: 1, y: 0 },
-        { x: -1, y: -1 },
-        { x: 1, y: -1 },
-        { x: -1, y: 1 },
-        { x: 1, y: 1 },
-      ];
+      return EIGHT_OFFSETS;
     case 'long_spear':
-      return [
-        { x: 0, y: -1 },
-        { x: 0, y: 1 },
-        { x: -1, y: 0 },
-        { x: 1, y: 0 },
-        { x: 0, y: -2 },
-        { x: 0, y: 2 },
-        { x: -2, y: 0 },
-        { x: 2, y: 0 },
-      ];
-    case 'archer': {
-      // Classic Cao Cao Zhuan bowman diamond (distance 2..3, not adjacent)
-      const pts: GridPoint[] = [];
-      for (let dy = -3; dy <= 3; dy++) {
-        for (let dx = -3; dx <= 3; dx++) {
-          const dist = Math.abs(dx) + Math.abs(dy);
-          if (dist >= 2 && dist <= 3) {
-            pts.push({ x: dx, y: dy });
-          }
-        }
-      }
-      return pts;
-    }
+      return LONG_SPEAR_OFFSETS;
+    case 'archer':
+      return ARCHER_OFFSETS;
   }
 }
 
@@ -176,9 +228,16 @@ export function getAttackableTiles(
   width: number,
   height: number,
 ): GridPoint[] {
-  return getAttackOffsets(pattern)
-    .map((o) => ({ x: originX + o.x, y: originY + o.y }))
-    .filter((p) => p.x >= 0 && p.y >= 0 && p.x < width && p.y < height);
+  const offsets = getAttackOffsets(pattern);
+  const res: GridPoint[] = [];
+  for (let i = 0; i < offsets.length; i++) {
+    const x = originX + offsets[i].x;
+    const y = originY + offsets[i].y;
+    if (x >= 0 && y >= 0 && x < width && y < height) {
+      res.push({ x, y });
+    }
+  }
+  return res;
 }
 
 export function isInAttackPattern(
@@ -188,9 +247,19 @@ export function isInAttackPattern(
   targetY: number,
   pattern: AttackPattern,
 ): boolean {
-  const dx = targetX - attackerX;
-  const dy = targetY - attackerY;
-  return getAttackOffsets(pattern).some((o) => o.x === dx && o.y === dy);
+  const dx = Math.abs(targetX - attackerX);
+  const dy = Math.abs(targetY - attackerY);
+  const dist = dx + dy;
+  switch (pattern) {
+    case 'cross':
+      return dist === 1;
+    case 'eight':
+      return dist > 0 && dx <= 1 && dy <= 1;
+    case 'long_spear':
+      return (dx === 0 && (dy === 1 || dy === 2)) || (dy === 0 && (dx === 1 || dx === 2));
+    case 'archer':
+      return dist >= 2 && dist <= 3;
+  }
 }
 
 export function getStrategyRangeTiles(

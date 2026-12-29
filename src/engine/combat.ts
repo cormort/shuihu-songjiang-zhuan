@@ -265,25 +265,28 @@ export function awardBattleExp(
     unit.maxMp += cls.mpGrowth;
     unit.mp = Math.min(unit.maxMp, unit.mp + cls.mpGrowth + 5);
   }
+  if (unit.level >= 30) unit.exp = 0;
 
   let weaponLeveledUp = false;
   if (unit.weapon && weaponExpGain > 0 && unit.weapon.level < 3) {
     unit.weapon.exp += weaponExpGain;
-    if (unit.weapon.exp >= 100) {
+    while (unit.weapon.exp >= 100 && unit.weapon.level < 3) {
       unit.weapon.exp -= 100;
       unit.weapon.level += 1;
       weaponLeveledUp = true;
     }
+    if (unit.weapon.level >= 3) unit.weapon.exp = 0;
   }
 
   let armorLeveledUp = false;
   if (unit.armor && armorExpGain > 0 && unit.armor.level < 3) {
     unit.armor.exp += armorExpGain;
-    if (unit.armor.exp >= 100) {
+    while (unit.armor.exp >= 100 && unit.armor.level < 3) {
       unit.armor.exp -= 100;
       unit.armor.level += 1;
       armorLeveledUp = true;
     }
+    if (unit.armor.level >= 3) unit.armor.exp = 0;
   }
 
   return {

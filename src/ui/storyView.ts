@@ -16,14 +16,16 @@ export function renderStoryView(
   scene: StoryScene,
   onComplete: () => void,
   options?: StoryViewOptions,
-) {
+): () => void {
   soundEngine.startBgm(options?.bgm ?? 'camp');
 
   let activeLines: StoryLine[] = [...scene.lines];
   let lineIndex = 0;
   let choiceShown = false;
   let choiceResolved = !scene.choice;
+  let choiceLocked = false;
   let showLogModal = false;
+  let disposed = false;
   const historyLog: StoryLine[] = [];
 
   const pushLog = (line?: StoryLine) => {
@@ -36,6 +38,7 @@ export function renderStoryView(
   pushLog(activeLines[0]);
 
   const render = () => {
+    if (disposed) return;
     const align = getAlignmentLabel(campaign.alignment);
     const curLine = activeLines[lineIndex] ?? activeLines[activeLines.length - 1];
     pushLog(curLine);
@@ -177,13 +180,18 @@ export function renderStoryView(
 
     container.querySelectorAll('[data-choice-idx]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (choiceLocked) return;
         const idx = Number((btn as HTMLElement).dataset.choiceIdx);
         const opt: StoryChoice | undefined = scene.choice?.options[idx];
         if (!opt) return;
+        choiceLocked = true;
         soundEngine.play('buff');
         campaign.alignment = Math.max(0, Math.min(100, campaign.alignment + opt.alignmentDelta));
-        if (opt.goldDelta) campaign.gold += opt.goldDelta;
+        if (opt.goldDelta) campaign.gold = Math.max(0, campaign.gold + opt.goldDelta);
         if (opt.rewardEquipmentId) addEquipmentToBag(campaign, opt.rewardEquipmentId);
+        if (opt.clearFlags) {
+          for (const flag of opt.clearFlags) delete campaign.storyFlags[flag];
+        }
         if (opt.setFlag) campaign.storyFlags[opt.setFlag] = true;
         if (opt.forceRoute) campaign.route = opt.forceRoute;
         options?.onChoiceMade?.(opt);
@@ -205,7 +213,7 @@ export function renderStoryView(
   };
 
   const advance = () => {
-    if (choiceShown || showLogModal) return;
+    if (disposed || choiceShown || showLogModal) return;
     soundEngine.play('cursor');
     if (lineIndex + 1 < activeLines.length) {
       lineIndex += 1;
@@ -220,6 +228,7 @@ export function renderStoryView(
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
+    if (disposed || e.repeat) return;
     if (showLogModal) {
       if (e.code === 'Escape') {
         showLogModal = false;
@@ -227,6 +236,8 @@ export function renderStoryView(
       }
       return;
     }
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input, select, textarea')) return;
     if (e.code === 'Space' || e.code === 'Enter') {
       e.preventDefault();
       advance();
@@ -234,9 +245,12 @@ export function renderStoryView(
   };
 
   const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
     window.removeEventListener('keydown', onKeyDown);
   };
 
   window.addEventListener('keydown', onKeyDown);
   render();
+  return cleanup;
 }
