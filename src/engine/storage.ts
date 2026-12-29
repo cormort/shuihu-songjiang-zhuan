@@ -3,6 +3,19 @@ import { HERO_MAP } from '../data/heroes';
 import { EQUIPMENT_MAP } from '../data/items';
 
 const SAVE_KEY = 'shuihu_songjiang_zhuan_save_v1';
+export const SAVE_VERSION = 3;
+
+/**
+ * Before version 3, chapters 1-5 had three scenes each and were told in full before the battle.
+ * Index = scenes finished then, value = where to resume now (always before the battle if it was still to come).
+ */
+const SCENES_BEFORE_V3: Record<string, number[]> = {
+  ch_1_qingfeng: [0, 0, 1, 2],
+  ch_2_jiangzhou: [0, 0, 1, 2],
+  ch_3_zhujiazhuang: [0, 0, 1, 2],
+  ch_4_gaotang: [0, 2, 3, 5],
+  ch_5_zengtoushi: [0, 2, 4, 6],
+};
 
 export function saveCampaign(state: CampaignState): boolean {
   try {
@@ -62,7 +75,8 @@ export function loadCampaign(): CampaignState | null {
     if (parsed.sceneProgress && typeof parsed.sceneProgress === 'object') {
       for (const [k, v] of Object.entries(parsed.sceneProgress)) {
         if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
-          sceneProgress[k] = Math.floor(v);
+          const old = (parsed.version ?? 0) < 3 ? SCENES_BEFORE_V3[k] : undefined;
+          sceneProgress[k] = old ? (old[Math.floor(v)] ?? old[3]) : Math.floor(v);
         }
       }
     }
@@ -79,7 +93,7 @@ export function loadCampaign(): CampaignState | null {
     const route = parsed.route === 'blue' || parsed.route === 'red' || parsed.route === 'common' ? parsed.route : 'common';
     const legacyChapterIds = ['ch_1_qingfeng', 'ch_2_jiangzhou', 'ch_3_zhujiazhuang'];
     return {
-      version: 2,
+      version: SAVE_VERSION,
       stageIndex: Math.max(0, Math.floor(parsed.stageIndex)),
       currentChapterId:
         typeof parsed.currentChapterId === 'string'

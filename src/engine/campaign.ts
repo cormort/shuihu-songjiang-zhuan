@@ -1,6 +1,7 @@
 import { BattleUnit, CampaignState, OwnedEquipment, RosterHero } from '../types/game';
 import { HERO_MAP } from '../data/heroes';
 import { EQUIPMENT_MAP } from '../data/items';
+import { SAVE_VERSION } from './storage';
 
 export function createInitialCampaign(): CampaignState {
   let nextUid = 1;
@@ -26,7 +27,7 @@ export function createInitialCampaign(): CampaignState {
   });
 
   return {
-    version: 2,
+    version: SAVE_VERSION,
     stageIndex: 0,
     currentChapterId: 'ch_0_prologue',
     route: 'common',

@@ -536,7 +536,10 @@ export interface StageConfig {
   enemySpawns: StageUnitSpawn[];
   allySpawns?: StageUnitSpawn[];
   triggers: BattleTrigger[];
-  preStory: StoryScene;
+  /** Never shown: the chapter's own scenes lead into the battle. */
+  preStory?: StoryScene;
+  /** The battle told as a story, for players who skip it. */
+  battleTale?: StoryScene;
   postStory: StoryScene;
   goldReward: number;
   rewardEquipmentId?: string;
@@ -571,7 +574,7 @@ export interface StageConfig {
   /** Two commanders whose posts bless the enemy in turn and shield the boss; each banner falls with its commander. */
   starArray?: Record<'sun' | 'moon', { uid: string; banner: { x: number; y: number } }>;
   /** The battle is fought just before this scene of its chapter, and the story resumes there. */
-  resumeScene?: number;
+  resumeScene: number;
 }
 
 export interface CampaignState {

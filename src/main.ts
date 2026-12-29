@@ -1,5 +1,5 @@
 import './styles/main.css';
-import { CampaignState, EndingDef, StoryChapter } from './types/game';
+import { CampaignState, EndingDef, StoryChapter, StoryScene } from './types/game';
 import { STAGES } from './data/stages';
 import {
   ENDING_MAP,
@@ -382,15 +382,7 @@ function openCamp(stageIndex: number, chapterId?: string, fromInterlude = false)
                           advanceAfterChapter(ch, true);
                           return;
                         }
-                        if (stage.resumeScene !== undefined) {
-                          playChapterStory(linkedChId, true, stage.resumeScene);
-                          return;
-                        }
-                        if (ch) {
-                          finishChapter(ch, true);
-                        } else {
-                          showChapterSelect();
-                        }
+                        playChapterStory(linkedChId, true, stage.resumeScene);
                       },
                       {
                         actLabel: `${stage.name}・戰後`,
@@ -413,28 +405,22 @@ function openCamp(stageIndex: number, chapterId?: string, fromInterlude = false)
         );
       },
       onSkipBattleToStory: () => {
-        const { resumeScene } = stage;
-        if (resumeScene !== undefined) {
+        const tell = (scene: StoryScene, next: () => void) =>
           switchView(() =>
-            renderStoryView(
-              appEl,
-              campaign,
-              stage.postStory,
-              () => playChapterStory(linkedChId, true, resumeScene),
-              {
-                actLabel: `${stage.name}・演義推進`,
-                onExitToMenu: () => showChapterSelect(),
-              },
-            ),
+            renderStoryView(appEl, campaign, scene, next, {
+              actLabel: `${stage.name}・演義推進`,
+              onExitToMenu: () => showChapterSelect(),
+            }),
           );
-          return;
-        }
-        const ch = STORY_CHAPTER_MAP[linkedChId];
-        if (fromInterlude && ch) {
-          advanceAfterChapter(ch, true);
-          return;
-        }
-        playChapterStory(linkedChId, true);
+        const aftermath = () =>
+          tell(stage.postStory, () => {
+            const ch = STORY_CHAPTER_MAP[linkedChId];
+            // From the interlude the chapter is already over; its choice must not count twice
+            if (fromInterlude && ch) advanceAfterChapter(ch, true);
+            else playChapterStory(linkedChId, true, stage.resumeScene);
+          });
+        if (stage.battleTale) tell(stage.battleTale, aftermath);
+        else aftermath();
       },
       onOpenChapters: () => showChapterSelect(),
       onOpenCodex: () => showCodex(() => openCamp(stageIndex, linkedChId, fromInterlude)),
