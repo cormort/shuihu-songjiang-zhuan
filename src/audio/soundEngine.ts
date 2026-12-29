@@ -231,7 +231,7 @@ class SoundEngine {
     }
     if (music.dataset.piece !== this.bgmMode) {
       music.dataset.piece = this.bgmMode;
-      music.src = `./assets/music/${this.bgmMode}.mp3`;
+      music.src = `./assets/music/${this.bgmMode}.m4a`;
     }
     if (music.paused) music.play().catch(() => {}); // refused before the first tap; the next sound asks again
   }
