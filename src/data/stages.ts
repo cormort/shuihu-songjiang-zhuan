@@ -2133,7 +2133,15 @@ export const STAGES: StageConfig[] = [
     weather: 'wind',
     resumeScene: 1,
     swimmers: ['zhangshun', 'ruanxiaoqi'],
-    morale: { banner: 't8r_flag', flee: { x: 27, y: 8 }, comrades: ['guansheng', 'linchong', 'qinming', 'huyanzhuo', 'dongping'] },
+    morale: {
+      banner: 't8r_flag',
+      flee: { x: 27, y: 8 },
+      comrades: ['guansheng', 'linchong', 'qinming', 'huyanzhuo', 'dongping'],
+      moods: {
+        red_benevolent_march: { start: 85, might: 1, sway: { below: 80, max: 3 } },
+        red_iron_dominion: { start: 100, might: 0.85, unyielding: true },
+      },
+    },
     deployFirst: ['gongsunsheng', 'zhangshun'],
     paintedMap: true,
     width: 28,
@@ -2230,7 +2238,11 @@ export const STAGES: StageConfig[] = [
         turn: 1,
         once: true,
         lines: [
-          { speakerId: 'wuyong', speakerName: '吳用', title: '智多星', text: '禁軍人多，【軍心】卻不齊。擊倒越多、陣勢越亂，軍心掉得越快；軍心一垮，童貫自己就會跑！' },
+          { speakerId: 'wuyong', speakerName: '吳用', title: '智多星', text: '禁軍人多，【軍心】卻不齊。擊倒越多、陣勢越亂，軍心掉得越快；軍心一垮，童貫自己就會跑！',
+            byFlag: {
+              red_benevolent_march: '濟州放歸的降卒，多是這些禁軍的同鄉。人還沒打，【軍心】已先低了一截！只要軍心再鬆動一點，關勝將軍便可上前【喊話】，一次能勸動三人；軍心一垮，童貫自己就會跑！',
+              red_iron_dominion: '高俅的首級傳遍各州，禁軍人人膽寒，出手已弱了幾分；可他們也認定落在梁山手裡必死，【死守不降】，喊話是沒用的。只能靠擊倒與亂陣打垮【軍心】，逼童貫自己逃！',
+            }, },
           { speakerId: 'wuyong', speakerName: '吳用', title: '智多星', text: '北翼擠在低窪處，張順、阮小七可去【水閘】決水；南翼踩著乾草，公孫勝先生可在【草坡】借東南風放火。' },
           { speakerId: 'huarong', speakerName: '花榮', title: '小李廣', text: '童貫每三回合便【斬逃兵】立威。讓我靠近他的【帥旗】，一箭射倒，看他還拿什麼壓陣！' },
           { speakerId: 'lujunyi', speakerName: '盧俊義', title: '玉麒麟', text: '關勝、林沖、秦明、呼延灼、董平！你五人【並肩】而戰，威力倍增。五虎齊出，踏平陳橋！' },
@@ -2272,7 +2284,10 @@ export const STAGES: StageConfig[] = [
         label: '📣 陣前喊話・勸降禁軍',
         once: true,
         lines: [
-          { speakerId: 'guansheng', speakerName: '關勝', title: '大刀', text: '京師禁軍的弟兄們聽著！昔日高俅、童貫克扣爾等軍餉，今日棄暗投明者一概不殺！頑抗奸賊者，看我青龍偃月刀！' },
+          { speakerId: 'guansheng', speakerName: '關勝', title: '大刀', text: '京師禁軍的弟兄們聽著！昔日高俅、童貫克扣爾等軍餉，今日棄暗投明者一概不殺！頑抗奸賊者，看我青龍偃月刀！',
+            byFlag: {
+              red_benevolent_march: '京師禁軍的弟兄們聽著！濟州的降卒領了路費，如今都已回到爹娘身邊，你們營裡早傳遍了吧？童貫克扣爾等軍餉，梁山卻送人還鄉。放下兵刃，一概不殺！',
+            }, },
         ],
         effect: { kind: 'sway', heroId: 'guansheng', reach: 3, max: 2 },
       },
@@ -2314,11 +2329,15 @@ export const STAGES: StageConfig[] = [
     },
     postStory: {
       id: 'story_8r_post',
-      title: '陳橋大捷・禁軍倒戈',
+      title: '陳橋大捷・帥旗傾倒',
       subtitle: '杏黃大旗插上陳橋驛',
       sceneBg: 'fire',
       lines: [
-        { speakerId: 'narrator', speakerName: '旁白', text: '帥旗一倒，十萬禁軍或降或散。昔日太祖黃袍加身的陳橋驛上，升起了梁山的杏黃大旗。' },
+        { speakerId: 'narrator', speakerName: '旁白', text: '帥旗一倒，十萬禁軍或降或散。昔日太祖黃袍加身的陳橋驛上，升起了梁山的杏黃大旗。',
+          byFlag: {
+            red_benevolent_march: '帥旗一倒，禁軍成營成營地放下兵刃，有人隔著河便喊起濟州同鄉的名字。昔日太祖黃袍加身的陳橋驛上，升起了梁山的杏黃大旗。',
+            red_iron_dominion: '帥旗一倒，禁軍仍無一人肯降，直戰到陳橋河水染紅，殘部才四散奔逃。昔日太祖黃袍加身的陳橋驛上，升起了梁山的杏黃大旗，四野無聲。',
+          }, },
       ],
     },
     goldReward: 1600,

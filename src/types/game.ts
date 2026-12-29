@@ -328,11 +328,25 @@ export interface StrategyForecast {
   reason?: string;
 }
 
+/** How an army takes the field after an earlier choice of the player's. */
+export interface ArmyMood {
+  /** Morale it starts with and can be rallied back to. */
+  start: number;
+  /** Multiplies every blow it strikes. */
+  might: number;
+  /** Nobody changes sides, whatever happens. */
+  unyielding?: boolean;
+  /** Replaces the limits of the speech that wins soldiers over. */
+  sway?: { below: number; max: number };
+}
+
 export interface StoryLine {
   speakerId?: string; // heroId or 'narrator'
   speakerName: string;
   title?: string;
   text: string;
+  /** Said instead of `text` after the choice that set this story flag. */
+  byFlag?: Record<string, string>;
   sceneBg?: SceneBg;
 }
 
@@ -555,7 +569,7 @@ export interface StageConfig {
   /** The enemy army loses heart as it is beaten: it strikes weaker, then its wounded change sides, and near nothing its
    *  commander makes for `flee`. He rallies it every third turn until the event `banner` has brought his standard down.
    *  `comrades` strike harder side by side. */
-  morale?: { banner: string; flee: { x: number; y: number }; comrades: string[] };
+  morale?: { banner: string; flee: { x: number; y: number }; comrades: string[]; moods?: Record<string, ArmyMood> };
   /** These heroes start among the enemy in disguise; `watchman` is the enemy who may see through them. */
   disguise?: { heroes: string[]; watchman: string };
   /** The fleeing boss is cut off, and the battle won, if his way leads him next to this hero. */

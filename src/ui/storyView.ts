@@ -1,6 +1,7 @@
 import { CampaignState, StoryChoice, StoryLine, StoryScene } from '../types/game';
 import { getHeroPortraitDataUrl } from '../graphics/pixelArt';
 import { addEquipmentToBag, getAlignmentLabel } from '../engine/campaign';
+import { linesFor } from '../engine/echo';
 import { soundEngine, type BgmName } from '../audio/soundEngine';
 
 export interface StoryViewOptions {
@@ -19,7 +20,7 @@ export function renderStoryView(
 ): () => void {
   soundEngine.startBgm(options?.bgm ?? 'camp');
 
-  let activeLines: StoryLine[] = [...scene.lines];
+  let activeLines: StoryLine[] = linesFor(campaign.storyFlags, scene.lines);
   let lineIndex = 0;
   let choiceShown = false;
   let choiceResolved = !scene.choice;
@@ -198,7 +199,7 @@ export function renderStoryView(
 
         choiceShown = false;
         choiceResolved = true;
-        activeLines = opt.followUp.length > 0 ? opt.followUp : activeLines;
+        activeLines = opt.followUp.length > 0 ? linesFor(campaign.storyFlags, opt.followUp) : activeLines;
         lineIndex = 0;
         if (opt.followUp.length === 0) {
           cleanup();

@@ -43,6 +43,7 @@ import {
   reconstructPath,
 } from '../engine/pathfinding';
 import { decideUnitAI } from '../engine/ai';
+import { echoOf, linesFor } from '../engine/echo';
 import { addEquipmentToBag, getEquipmentByUid, syncBattleResultsToCampaign } from '../engine/campaign';
 import { saveCampaign } from '../engine/storage';
 import { HD2DBattleRenderer } from '../graphics/hd2dRenderer';
@@ -395,10 +396,12 @@ export function mountBattleScene(
   const shownProps = new Set<string>();
   let fleeTile: GridPoint | undefined;
   let fledCount = 0;
-  let morale = 100;
+  const mood = echoOf(campaign.storyFlags, stage.morale?.moods);
+  const fullMorale = mood?.start ?? 100;
+  let morale = fullMorale;
   const mourned = new Set<string>();
   const loseMorale = (amount: number) => {
-    morale = Math.max(0, Math.min(100, morale - amount));
+    morale = Math.max(0, Math.min(fullMorale, morale - amount));
   };
   const syncMorale = () => {
     if (!stage.morale) return;
@@ -407,9 +410,9 @@ export function mountBattleScene(
       mourned.add(u.uid);
       loseMorale(MORALE_PER_LOSS);
     }
-    applyMorale(stage, units, morale);
+    applyMorale(stage, units, morale, mood);
     const el = container.querySelector('#hud-morale');
-    if (el) el.textContent = `⚑ 禁軍軍心 ${morale}（${morale <= MORALE_ROUT ? '崩潰' : morale < MORALE_BREAKING ? '傷兵倒戈' : morale < MORALE_SHAKEN ? '動搖，攻擊↓' : '穩固'}）`;
+    if (el) el.textContent = `⚑ 禁軍軍心 ${morale}（${morale <= MORALE_ROUT ? '崩潰' : morale < MORALE_BREAKING ? (mood?.unyielding ? '死戰不降' : '傷兵倒戈') : morale < MORALE_SHAKEN ? '動搖，攻擊↓' : '穩固'}）`;
   };
   const changeSides = (u: BattleUnit) => {
     defect(u);
@@ -581,7 +584,8 @@ export function mountBattleScene(
     el.remove();
   };
 
-  const showInBattleDialog = (lines: StoryLine[]): Promise<void> => {
+  const showInBattleDialog = (script: StoryLine[]): Promise<void> => {
+    const lines = linesFor(campaign.storyFlags, script);
     if (left) return new Promise(() => {}); // like sleep(): whatever was in progress stops here
     if (lines.length === 0) return Promise.resolve();
     const restoreView = renderer.holdView();
@@ -690,7 +694,7 @@ export function mountBattleScene(
   const canAct = (trig: BattleTrigger, unit: BattleUnit): boolean => {
     const { heroes = [], gathered, moraleBelow, tile, range = 0, effect } = trig;
     if (!heroes.includes(unit.heroId)) return false;
-    if (moraleBelow !== undefined && morale >= moraleBelow) return false;
+    if (moraleBelow !== undefined && morale >= ((effect?.kind === 'sway' && mood?.sway?.below) || moraleBelow)) return false;
     if (tile && manhattan(unit, tile) > range) return false;
     if (effect?.kind === 'sway' && listeners(unit, effect).length === 0) return false;
     if (effect?.kind === 'surrender' && yielding(effect).length === 0) return false;
@@ -699,7 +703,7 @@ export function mountBattleScene(
   };
   /** Who would change sides if this hero spoke up here. */
   const listeners = (speaker: BattleUnit, { reach, max }: { reach: number; max: number }) =>
-    waverers(units.filter((u) => manhattan(u, speaker) <= reach), max, 0.8);
+    mood?.unyielding ? [] : waverers(units.filter((u) => manhattan(u, speaker) <= reach), mood?.sway?.max ?? max, 0.8);
 
   const findAvailableAdjacentTriggers = (unit: BattleUnit): BattleTrigger[] => {
     const available: BattleTrigger[] = [];
@@ -1892,7 +1896,7 @@ export function mountBattleScene(
   const settleMorale = async () => {
     if (!stage.morale) return;
     syncMorale();
-    const turning = morale < MORALE_BREAKING ? waverers(units, 2) : [];
+    const turning = morale < MORALE_BREAKING && !mood?.unyielding ? waverers(units, 2) : [];
     if (turning.length > 0) {
       uiMode = 'busy';
       turning.forEach(changeSides);

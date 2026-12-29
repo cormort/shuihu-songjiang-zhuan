@@ -1,4 +1,4 @@
-import { BattleUnit, StageConfig } from '../types/game';
+import { ArmyMood, BattleUnit, StageConfig } from '../types/game';
 
 /** What the fall of one soldier, or his changing sides, costs the enemy's morale. */
 export const MORALE_PER_LOSS = 4;
@@ -22,12 +22,12 @@ export function comradesBeside(unit: BattleUnit, units: BattleUnit[], heroIds: s
 }
 
 /** Brings everybody's striking power in line with the enemy's morale and where the sworn comrades stand. */
-export function applyMorale(stage: StageConfig, units: BattleUnit[], morale: number) {
+export function applyMorale(stage: StageConfig, units: BattleUnit[], morale: number, mood?: ArmyMood) {
   if (!stage.morale) return;
   const { comrades } = stage.morale;
   for (const u of units) {
     if (u.isBoss) u.ward = bodyguard(morale);
-    if (u.faction === 'enemy') u.might = morale < MORALE_SHAKEN ? 0.8 : 1;
+    if (u.faction === 'enemy') u.might = (morale < MORALE_SHAKEN ? 0.8 : 1) * (mood?.might ?? 1);
     else u.might = comrades.includes(u.heroId) ? 1 + 0.08 * comradesBeside(u, units, comrades) : 1;
   }
 }
