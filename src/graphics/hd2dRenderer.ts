@@ -35,8 +35,29 @@ interface UnitSpriteRecord {
   body: THREE.Mesh;
   material: THREE.MeshStandardMaterial;
   ringMaterial: THREE.MeshBasicMaterial;
+  shadowMesh: THREE.Mesh;
   lastFrame: 0 | 1;
   lastFlipX: boolean;
+  baseEmissiveIntensity: number;
+  flashing: boolean;
+}
+
+type LungeStyle = 'melee' | 'spear' | 'bow';
+
+type UnitMotion =
+  | { kind: 'lunge'; style: LungeStyle; dirX: number; dirZ: number; bornAt: number; duration: number }
+  | { kind: 'hit'; dirX: number; dirZ: number; isCrit: boolean; bornAt: number; duration: number }
+  | { kind: 'dodge'; dirX: number; dirZ: number; bornAt: number; duration: number };
+
+interface DyingUnit {
+  group: THREE.Group;
+  body: THREE.Mesh;
+  material: THREE.MeshStandardMaterial;
+  baseY: number;
+  /** Which way a slain unit topples; 0 for one who leaves alive (rescued, surrendered, escaped) and only fades. */
+  tiltDir: number;
+  bornAt: number;
+  duration: number;
 }
 
 export class HD2DBattleRenderer {
@@ -101,6 +122,9 @@ export class HD2DBattleRenderer {
 
   private floatingTexts: Array<Omit<FloatingText, 'id'>> = [];
   private effects: ActiveEffect[] = [];
+  private fxLights: THREE.PointLight[] = [];
+  private unitMotions = new Map<string, UnitMotion>();
+  private dyingUnits: DyingUnit[] = [];
   private movingAnim: MovingSpriteAnim | null = null;
   private shakeUntil = 0;
   private shakeStrength = 0;
@@ -174,6 +198,13 @@ export class HD2DBattleRenderer {
       this.fxGroup,
       this.atmosGroup,
     );
+
+    // Pre-allocated PointLight pool prevents MeshStandardMaterial shader recompiles during combat VFX
+    for (let i = 0; i < 2; i++) {
+      const pl = new THREE.PointLight('#ffffff', 0, 8);
+      this.scene.add(pl);
+      this.fxLights.push(pl);
+    }
 
     // Post-processing: Render -> UnrealBloom -> light rays and colour grading
     this.composer = new EffectComposer(this.renderer);
@@ -648,7 +679,11 @@ export class HD2DBattleRenderer {
 
       const spent = unit.acted && unit.faction === 'player';
       rec.material.color.set(spent ? '#6e6e6e' : '#ffffff');
-      rec.material.emissiveIntensity = spent ? 0.08 : 0.34;
+      rec.baseEmissiveIntensity = spent ? 0.08 : 0.34;
+      if (!rec.flashing) {
+        rec.material.emissive.set('#ffffff');
+        rec.material.emissiveIntensity = rec.baseEmissiveIntensity;
+      }
       rec.ringMaterial.color.set(
         unit.uid === this.state.selectedUnitUid ? '#ffe066' : RING_COLOR[unit.faction],
       );
@@ -656,9 +691,25 @@ export class HD2DBattleRenderer {
 
     for (const [uid, rec] of this.unitRecords) {
       if (!aliveIds.has(uid)) {
-        disposeTree(rec.group);
-        this.unitGroup.remove(rec.group);
+        this.unitMotions.delete(uid);
         this.unitRecords.delete(uid);
+        rec.ringMaterial.visible = false;
+        rec.shadowMesh.visible = false;
+        const boat = rec.group.getObjectByName('boat');
+        if (boat) boat.visible = false;
+        rec.material.transparent = true;
+        rec.material.alphaTest = 0.04;
+        rec.material.depthWrite = false;
+        rec.material.needsUpdate = true;
+        this.dyingUnits.push({
+          group: rec.group,
+          body: rec.body,
+          material: rec.material,
+          baseY: rec.body.position.y,
+          tiltDir: this.state.units.some((u) => u.uid === uid && u.hp <= 0) ? (rec.lastFlipX ? 1 : -1) : 0,
+          bornAt: performance.now(),
+          duration: 320,
+        });
       }
     }
   }
@@ -682,18 +733,29 @@ export class HD2DBattleRenderer {
     body.scale.x = lastFlipX ? -1 : 1;
 
     // Soft contact shadow under the boots
-    addMesh(
+    const shadowMesh = addMesh(
       group,
       new THREE.CircleGeometry(0.34, 16),
       new THREE.MeshBasicMaterial({ color: '#0a0705', transparent: true, opacity: 0.42, depthWrite: false }),
       [0, 0.015, 0],
-    ).rotation.x = -Math.PI / 2;
+    );
+    shadowMesh.rotation.x = -Math.PI / 2;
 
     const ringMaterial = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
     addMesh(group, new THREE.RingGeometry(0.34, 0.42, 24), ringMaterial, [0, 0.028, 0]).rotation.x = -Math.PI / 2;
 
     this.unitGroup.add(group);
-    return { group, body, material, ringMaterial, lastFrame: 0, lastFlipX };
+    return {
+      group,
+      body,
+      material,
+      ringMaterial,
+      shadowMesh,
+      lastFrame: 0,
+      lastFlipX,
+      baseEmissiveIntensity: 0.34,
+      flashing: false,
+    };
   }
 
   start() {
@@ -730,7 +792,10 @@ export class HD2DBattleRenderer {
     disposeTree(this.scene);
     this.scene.clear();
     this.unitRecords.clear();
+    this.unitMotions.clear();
+    this.dyingUnits.length = 0;
     this.effects.length = 0;
+    this.fxLights.length = 0;
     this.floatingTexts.length = 0;
     this.escapeBeacons.length = 0;
     this.anchors.clear();
@@ -749,25 +814,89 @@ export class HD2DBattleRenderer {
 
   spawnFloatingText(tx: number, ty: number, text: string, color = '#fff', scale = 1) {
     if (this.disposed) return;
+    const now = performance.now();
+    // Stack simultaneous texts on the same tile (e.g. "-74" + "擊破！" or "+HP" + "+MP") cleanly
+    let recentSameTile = 0;
+    for (let i = 0; i < this.floatingTexts.length; i++) {
+      const ft = this.floatingTexts[i];
+      if (ft.x === tx && ft.y === ty && now - ft.bornAt < 380) recentSameTile++;
+    }
     this.floatingTexts.push({
       x: tx,
       y: ty,
       text,
       color,
-      bornAt: performance.now(),
+      bornAt: now,
       duration: 1100,
       scale,
+      offsetY: recentSameTile * 24,
     });
   }
 
-  spawnEffect(kind: EffectKind, fromTile: GridPoint, toTile: GridPoint, duration = 480) {
+  spawnEffect(kind: EffectKind, fromTile: GridPoint, toTile: GridPoint, duration = 480, flip = false) {
     if (this.disposed) return;
     this.revealTile(toTile);
     const from = this.gridToWorldInto(fromTile.x, fromTile.y, new THREE.Vector3());
     const to = this.gridToWorldInto(toTile.x, toTile.y, new THREE.Vector3());
-    const fx = createEffect(kind, from, to, performance.now(), duration);
+    const fx = createEffect(kind, from, to, performance.now(), duration, flip);
     this.fxGroup.add(fx.group);
     this.effects.push(fx);
+  }
+
+  /** Plays a non-blocking attack lunge / spear dart / bow draw recoil on `unitUid`. */
+  animateLunge(unitUid: string, towardTile: GridPoint, duration = 300, style: LungeStyle = 'melee') {
+    if (this.disposed || !this.state) return;
+    const unit = this.state.units.find((u) => u.uid === unitUid);
+    if (!unit) return;
+    const dx = towardTile.x - unit.x;
+    const dz = towardTile.y - unit.y;
+    const len = Math.hypot(dx, dz);
+    const dirX = len > 1e-3 ? dx / len : unit.facing === 'left' ? -1 : 1;
+    const dirZ = len > 1e-3 ? dz / len : 0;
+    this.unitMotions.set(unitUid, { kind: 'lunge', style, dirX, dirZ, bornAt: performance.now(), duration });
+  }
+
+  /** Plays a directional hit knockback and impact flash on `unitUid`. */
+  animateHit(unitUid: string, fromTile: GridPoint, isCrit = false) {
+    if (this.disposed || !this.state) return;
+    const unit = this.state.units.find((u) => u.uid === unitUid);
+    if (!unit) return;
+    const dx = unit.x - fromTile.x;
+    const dz = unit.y - fromTile.y;
+    const len = Math.hypot(dx, dz);
+    const dirX = len > 1e-3 ? dx / len : unit.facing === 'left' ? 1 : -1;
+    const dirZ = len > 1e-3 ? dz / len : 0;
+    this.unitMotions.set(unitUid, {
+      kind: 'hit',
+      dirX,
+      dirZ,
+      isCrit,
+      bornAt: performance.now(),
+      duration: isCrit ? 340 : 230,
+    });
+  }
+
+  /** Plays a quick agile sidestep hop when `unitUid` evades an attack. */
+  animateDodge(unitUid: string, fromTile: GridPoint) {
+    if (this.disposed || !this.state) return;
+    const unit = this.state.units.find((u) => u.uid === unitUid);
+    if (!unit) return;
+    const ax = unit.x - fromTile.x;
+    const az = unit.y - fromTile.y;
+    const len = Math.hypot(ax, az) || 1;
+    const nx = ax / len;
+    const nz = az / len;
+    // Blend lateral sidestep with a slight retreat
+    const sx = -nz * 0.72 + nx * 0.45;
+    const sz = nx * 0.72 + nz * 0.45;
+    const sLen = Math.hypot(sx, sz) || 1;
+    this.unitMotions.set(unitUid, {
+      kind: 'dodge',
+      dirX: sx / sLen,
+      dirZ: sz / sLen,
+      bornAt: performance.now(),
+      duration: 290,
+    });
   }
 
   triggerShake(strength = 6, durationMs = 240) {
@@ -857,6 +986,8 @@ export class HD2DBattleRenderer {
       }
       this.effects.length = write;
     }
+    this.syncEffectLights();
+    this.updateDyingUnits(now);
 
     this.composer.render();
     this.drawHud(this.state.units, now);
@@ -907,6 +1038,93 @@ export class HD2DBattleRenderer {
       if (!unit.alive || !rec) continue;
 
       const pos = this.unitPositionInto(unit, now, this.scratchVec3);
+      const motion = this.unitMotions.get(unit.uid);
+      let tilt = 0;
+      let flashing = false;
+
+      if (motion) {
+        const rawT = (now - motion.bornAt) / motion.duration;
+        if (rawT >= 1) {
+          this.unitMotions.delete(unit.uid);
+        } else {
+          const t = Math.max(0, rawT);
+          const signX = Math.abs(motion.dirX) > 0.05 ? Math.sign(motion.dirX) : unit.facing === 'left' ? -1 : 1;
+          if (motion.kind === 'lunge') {
+            let fwd = 0;
+            let hop = 0;
+            let lean = 0;
+            if (motion.style === 'bow') {
+              const s = Math.sin(t * Math.PI);
+              fwd = -0.16 * s * (1 - t * 0.35);
+              lean = -0.1 * s;
+            } else if (motion.style === 'spear') {
+              if (t < 0.14) {
+                const u = t / 0.14;
+                fwd = -0.14 * u;
+                lean = -0.1 * u;
+              } else if (t < 0.38) {
+                const u = (t - 0.14) / 0.24;
+                const e = 1 - (1 - u) ** 3;
+                fwd = -0.14 + 0.7 * e;
+                hop = Math.sin(u * Math.PI) * 0.06;
+                lean = -0.1 + 0.34 * e;
+              } else {
+                const u = (t - 0.38) / 0.62;
+                const e = (1 - u) ** 2;
+                fwd = 0.56 * e;
+                lean = 0.24 * e;
+              }
+            } else {
+              if (t < 0.18) {
+                const u = t / 0.18;
+                fwd = -0.1 * Math.sin(u * Math.PI * 0.5);
+                lean = -0.08 * u;
+              } else if (t < 0.44) {
+                const u = (t - 0.18) / 0.26;
+                const e = 1 - (1 - u) ** 3;
+                fwd = -0.1 + 0.54 * e;
+                hop = Math.sin(u * Math.PI) * 0.11;
+                lean = -0.08 + 0.28 * e;
+              } else {
+                const u = (t - 0.44) / 0.56;
+                const e = (1 - u) ** 2;
+                fwd = 0.44 * e;
+                lean = 0.2 * e;
+              }
+            }
+            pos.x += motion.dirX * fwd;
+            pos.z += motion.dirZ * fwd;
+            pos.y += hop;
+            tilt = -signX * lean;
+          } else if (motion.kind === 'hit') {
+            const amp = motion.isCrit ? 0.3 : 0.17;
+            const knock = amp * Math.sin(Math.min(1, t * 2.2) * Math.PI * 0.5) * (1 - t) ** 1.4;
+            const shudder = motion.isCrit ? Math.sin(t * Math.PI * 6) * 0.055 * (1 - t) : 0;
+            pos.x += motion.dirX * knock + shudder;
+            pos.z += motion.dirZ * knock;
+            tilt = -signX * (motion.isCrit ? 0.22 : 0.13) * Math.sin(t * Math.PI);
+            if (t < 0.65) {
+              flashing = true;
+              const f = 1 - t / 0.65;
+              rec.material.emissive.set(motion.isCrit ? '#ff8a66' : '#ffd2c2');
+              rec.material.emissiveIntensity = rec.baseEmissiveIntensity + f * (motion.isCrit ? 1.45 : 0.95);
+            }
+          } else {
+            const s = Math.sin(t * Math.PI);
+            pos.x += motion.dirX * 0.3 * s;
+            pos.z += motion.dirZ * 0.3 * s;
+            pos.y += 0.14 * s;
+            tilt = -signX * 0.14 * s;
+          }
+        }
+      }
+
+      if (rec.flashing && !flashing) {
+        rec.material.emissive.set('#ffffff');
+        rec.material.emissiveIntensity = rec.baseEmissiveIntensity;
+      }
+      rec.flashing = flashing;
+      rec.body.rotation.z = tilt;
       rec.group.position.copy(pos);
 
       // The unit's own tile, and the one between it and the camera
@@ -930,6 +1148,51 @@ export class HD2DBattleRenderer {
       this.anchors.set(unit.uid, this.toOverlay(pos));
     }
     this.diorama?.treeMats.forEach((mats, key) => fadeTrees(mats, this.seeThrough.has(key)));
+  }
+
+  /** Drives the pre-allocated PointLight pool from the brightest active VFX without reallocating lights. */
+  private syncEffectLights() {
+    let used = 0;
+    for (let i = this.effects.length - 1; i >= 0 && used < this.fxLights.length; i--) {
+      const fx = this.effects[i];
+      if (!fx.light) continue;
+      const mult = fx.light.curve ? fx.light.curve(fx.progress) : 1 - fx.progress;
+      const intensity = fx.light.intensity * Math.max(0, mult);
+      if (intensity <= 0.01) continue;
+      const pl = this.fxLights[used++];
+      pl.color.set(fx.light.color);
+      pl.position.copy(fx.light.pos);
+      pl.distance = fx.light.distance;
+      pl.intensity = intensity;
+    }
+    for (let i = used; i < this.fxLights.length; i++) {
+      this.fxLights[i].intensity = 0;
+    }
+  }
+
+  /** Smoothly dissolves departing unit sprites over 320ms before freeing their GPU resources. */
+  private updateDyingUnits(now: number) {
+    if (this.dyingUnits.length === 0) return;
+    let write = 0;
+    for (let i = 0; i < this.dyingUnits.length; i++) {
+      const d = this.dyingUnits[i];
+      const rawT = (now - d.bornAt) / d.duration;
+      if (rawT >= 1) {
+        disposeTree(d.group);
+        this.unitGroup.remove(d.group);
+      } else {
+        const t = Math.max(0, rawT);
+        d.material.opacity = (1 - t) * (1 - t);
+        if (d.tiltDir) {
+          d.material.emissive.set('#ff6b57');
+          d.material.emissiveIntensity = 0.55 * (1 - t);
+          d.body.position.y = d.baseY - t * 0.24;
+          d.body.rotation.z = d.tiltDir * t * 0.28;
+        }
+        this.dyingUnits[write++] = d;
+      }
+    }
+    this.dyingUnits.length = write;
   }
 
   /** World position of a unit, following its hop animation while it moves. */

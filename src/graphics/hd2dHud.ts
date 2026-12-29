@@ -60,11 +60,11 @@ export function drawUnitHud(ctx: CanvasRenderingContext2D, unit: BattleUnit, { s
 /** Damage / status text that rises and fades. `t` is 0..1 progress. */
 export function drawFloatingText(
   ctx: CanvasRenderingContext2D,
-  ft: Pick<FloatingText, 'text' | 'color' | 'scale'>,
+  ft: Pick<FloatingText, 'text' | 'color' | 'scale' | 'offsetY'>,
   t: number,
   { sx, sy }: ScreenPoint,
 ) {
-  const y = sy - t * 44;
+  const y = sy - (ft.offsetY ?? 0) - t * 44;
   ctx.save();
   ctx.globalAlpha = Math.max(0, t < 0.7 ? 1 : 1 - (t - 0.7) / 0.3);
   ctx.font = `900 ${Math.round(18 * (ft.scale ?? 1))}px "Noto Serif TC", sans-serif`;

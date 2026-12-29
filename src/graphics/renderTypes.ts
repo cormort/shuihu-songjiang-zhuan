@@ -10,12 +10,16 @@ export interface FloatingText {
   bornAt: number;
   duration: number;
   scale?: number;
+  offsetY?: number;
 }
 
 export interface VisualEffect {
   id: number;
   kind:
     | 'slash'
+    | 'crit_slash'
+    | 'thrust'
+    | 'hit_spark'
     | 'arrow'
     | 'muzzle'
     | 'shell'

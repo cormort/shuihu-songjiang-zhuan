@@ -857,29 +857,49 @@ export function mountBattleScene(
         }
         if (from) {
           renderer.spawnEffect('muzzle', from, from, 420);
-          soundEngine.play('fire');
+          soundEngine.play('cannon');
           renderer.triggerShake(6, 260);
           await sleep(320);
           for (const t of tiles) renderer.spawnEffect('shell', from, t, 850);
           await sleep(850);
         }
         if (against) warnTiles = new Set();
+        if (fx === 'arrow') {
+          soundEngine.play('bow');
+          for (const t of tiles) {
+            renderer.spawnEffect('arrow', { x: t.x + 3, y: t.y - 2 }, t, 540);
+          }
+          await sleep(460);
+        }
         for (const t of tiles) {
-          renderer.spawnEffect(hooks ? 'slash' : (fx ?? 'fire'), fx === 'arrow' ? { x: t.x + 3, y: t.y - 2 } : t, t, 900);
+          if (fx !== 'arrow') {
+            renderer.spawnEffect(hooks ? 'slash' : (fx ?? 'fire'), t, t, 900);
+          }
           const u = getUnitAt(units, t.x, t.y);
           if (!u || (u.faction === 'enemy') === (against === 'player')) continue;
+          if (fx === 'arrow') renderer.spawnEffect('hit_spark', { x: t.x + 3, y: t.y - 2 }, t, 320);
           if (hooks) u.statuses = u.statuses.filter((s) => s.type !== 'defUp');
           u.hp = Math.max(1, u.hp - damage);
           applyStatus(u, 'defDown', 2);
+          renderer.animateHit(u.uid, from ?? t, Boolean(hooks));
           renderer.spawnFloatingText(u.x, u.y, `-${damage}`, '#ff8a5b', 1.2);
         }
-        soundEngine.play(hooks || fx === 'arrow' ? 'crit' : 'fire');
+        const trapSfx = hooks
+          ? 'crit'
+          : fx === 'arrow'
+            ? 'hit'
+            : fx === 'water' || fx === 'earth' || fx === 'thunder'
+              ? fx
+              : from
+                ? 'cannon'
+                : 'fire';
+        soundEngine.play(trapSfx);
         renderer.triggerShake(8, 420);
         if (burns) {
           burning = { tiles, turns: burns };
           for (const t of tiles) shownProps.add(`${t.x},${t.y}`);
         }
-        await sleep(900);
+        await sleep(fx === 'arrow' ? 480 : 900);
       } else if (trig.effect.kind === 'sway') {
         const { effect } = trig;
         const speaker = units.find((u) => u.alive && u.heroId === effect.heroId);
@@ -903,7 +923,8 @@ export function mountBattleScene(
           const dmg = Math.min(hurt.hp - 1, Math.round(hurt.maxHp * 0.35));
           hurt.hp -= dmg;
           hurt.baseStats = { ...hurt.baseStats, force: Math.round(hurt.baseStats.force * 0.75) };
-          renderer.spawnEffect('slash', hurt, hurt, 700);
+          renderer.spawnEffect('crit_slash', hurt, hurt, 650);
+          renderer.animateHit(hurt.uid, hurt, true);
           renderer.spawnFloatingText(hurt.x, hurt.y, `-${dmg} 斷臂！`, '#ff6b6b', 1.35);
           renderer.triggerShake(8, 420);
           soundEngine.play('crit');
@@ -1133,28 +1154,50 @@ export function mountBattleScene(
       hitPct: number,
       critPct: number,
       labelPrefix = '',
+      flipSlash = false,
     ) => {
       const isBow = src.classId === 'archer';
-      soundEngine.play(isBow ? 'bow' : 'slash');
-      renderer.spawnEffect(isBow ? 'arrow' : 'slash', src, dst, isBow ? 360 : 420);
-      await sleep(isBow ? 320 : 200);
+      const isSpear = src.classId === 'lancer';
+      const isHit = Math.random() * 100 <= hitPct;
+      const isCrit = isHit && Math.random() * 100 < critPct;
 
-      const hitRoll = Math.random() * 100;
-      if (hitRoll > hitPct) {
+      if (isBow) {
+        renderer.animateLunge(src.uid, dst, 260, 'bow');
+        soundEngine.play('bow');
+        renderer.spawnEffect('arrow', src, dst, 340);
+        await sleep(300);
+      } else {
+        renderer.animateLunge(src.uid, dst, 320, isSpear ? 'spear' : 'melee');
+        soundEngine.play(isSpear ? 'thrust' : 'slash');
+        const meleeFx = isCrit ? 'crit_slash' : isSpear ? 'thrust' : 'slash';
+        renderer.spawnEffect(meleeFx, src, dst, isCrit ? 480 : 400, flipSlash);
+        await sleep(isHit ? 140 : 125);
+      }
+
+      if (!isHit) {
+        renderer.animateDodge(dst.uid, src);
+        soundEngine.play('dodge');
         renderer.spawnFloatingText(dst.x, dst.y, '閃避！', '#cfd8e3', 1);
         addLog(`${src.name}攻擊${dst.name}，被靈巧閃避！`);
+        await sleep(220);
         return;
       }
 
-      const isCrit = Math.random() * 100 < critPct;
       const dmg = isCrit ? Math.round(dmgBase * 1.5) : dmgBase;
       dst.hp = Math.max(0, dst.hp - dmg);
+      if (isBow) {
+        renderer.spawnEffect(isCrit ? 'crit_slash' : 'hit_spark', src, dst, isCrit ? 460 : 300, flipSlash);
+      }
+      renderer.animateHit(dst.uid, src, isCrit);
+
       if (isCrit) {
         soundEngine.play('crit');
-        renderer.triggerShake(6, 240);
+        renderer.triggerShake(7, 260);
         renderer.spawnFloatingText(dst.x, dst.y, `會心 -${dmg}!`, '#ffd43b', 1.3);
         addLog(`💥 ${src.name}使出會心一擊！對${dst.name}造成 ${dmg} 點重創！`);
       } else {
+        soundEngine.play('hit');
+        renderer.triggerShake(2.8, 110);
         renderer.spawnFloatingText(dst.x, dst.y, `${labelPrefix}-${dmg}`, '#ff6b6b', 1.05);
         addLog(`${src.name}攻擊${dst.name}，造成 ${dmg} 點傷害。`);
       }
@@ -1171,13 +1214,13 @@ export function mountBattleScene(
       }
       syncCanvasState();
       renderSidebar();
-      await sleep(280);
+      await sleep(isCrit ? 320 : 260);
     };
 
     await doStrike(attacker, defender, fc.attackerDamage, fc.attackerHit, fc.attackerCrit);
 
     if (defender.alive && fc.attackerDouble) {
-      await doStrike(attacker, defender, Math.round(fc.attackerDamage * 0.85), fc.attackerHit, fc.attackerCrit, '連擊 ');
+      await doStrike(attacker, defender, Math.round(fc.attackerDamage * 0.85), fc.attackerHit, fc.attackerCrit, '連擊 ', true);
     }
 
     if (!defender.alive) {
@@ -1227,11 +1270,6 @@ export function mountBattleScene(
       });
 
     if (skill.targetFaction === 'enemy') unmask(caster);
-    if (skill.element === 'fire') soundEngine.play('fire');
-    else if (skill.element === 'thunder') soundEngine.play('thunder');
-    else if (skill.effectType === 'heal') soundEngine.play('heal');
-    else soundEngine.play('buff');
-
     const fxKind =
       skill.element === 'fire'
         ? 'fire'
@@ -1248,6 +1286,7 @@ export function mountBattleScene(
                   : skill.effectType.startsWith('debuff')
                     ? 'debuff'
                     : 'buff';
+    soundEngine.play(fxKind);
 
     for (const pt of aoeTiles) {
       renderer.spawnEffect(fxKind, caster, pt, 520);
@@ -1295,6 +1334,7 @@ export function mountBattleScene(
       } else if (skill.effectType === 'damage') {
         if (Math.random() * 100 <= fc.hit) {
           target.hp = Math.max(0, target.hp - fc.value);
+          renderer.animateHit(target.uid, caster, false);
           renderer.spawnFloatingText(target.x, target.y, `-${fc.value}`, '#ff922b', 1.2);
           addLog(`🔥 ${caster.name}施放【${skill.name}】，對${target.name}造成 ${fc.value} 點策略傷害！`);
           if (target.hp <= 0) {
@@ -1937,16 +1977,23 @@ export function mountBattleScene(
     uiMode = 'busy';
     const target = marked;
     const hit = exposedMark();
-    renderer.spawnEffect('arrow', from, target, 700);
-    soundEngine.play(hit ? 'crit' : 'step');
-    await sleep(700);
+    from.facing = target.x < from.x ? 'left' : target.x > from.x ? 'right' : from.facing;
+    renderer.animateLunge(from.uid, target, 280, 'bow');
+    renderer.spawnEffect('arrow', from, target, 600);
+    soundEngine.play('bow');
+    await sleep(560);
     if (hit) {
       const dmg = Math.min(target.hp - 1, stage.sniper.damage);
       target.hp -= dmg;
+      renderer.spawnEffect('crit_slash', from, target, 420);
+      renderer.animateHit(target.uid, from, true);
+      soundEngine.play('crit');
       renderer.spawnFloatingText(target.x, target.y, `-${dmg} 重箭！`, '#ff6b6b', 1.3);
-      renderer.triggerShake(5, 240);
+      renderer.triggerShake(6, 260);
       addLog(`🎯 ${from.name}一箭射中${target.name}，造成 ${dmg} 點傷害！`);
     } else {
+      renderer.animateDodge(target.uid, from);
+      soundEngine.play('dodge');
       renderer.spawnFloatingText(target.x, target.y, '掩蔽！', '#78e08f', 1.2);
       addLog(`🛡 ${target.name}躲入掩蔽，${from.name}的箭落空了。`);
     }
