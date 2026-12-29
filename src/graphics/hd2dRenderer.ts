@@ -9,6 +9,7 @@ import { GridPoint } from '../engine/pathfinding';
 import { BattleRenderState, FloatingText, MovingSpriteAnim } from './renderTypes';
 import { Minimap } from './minimap';
 import { releaseHD2DTextures } from './hd2dAssets';
+import { qiWarmUp } from './qiFx';
 import { ActiveEffect, createEffect, EffectKind, updateEffect } from './hd2dEffects';
 import { drawFloatingText, drawUnitHud, ScreenPoint } from './hd2dHud';
 import { Diorama, fadeTrees, updateParticles, WEATHER_LOOK } from './hd2dMap';
@@ -199,6 +200,7 @@ export class HD2DBattleRenderer {
       this.atmosGroup,
     );
 
+    this.scene.add(qiWarmUp());
     // Pre-allocated PointLight pool prevents MeshStandardMaterial shader recompiles during combat VFX
     for (let i = 0; i < 2; i++) {
       const pl = new THREE.PointLight('#ffffff', 0, 8);
@@ -1107,7 +1109,7 @@ export class HD2DBattleRenderer {
               flashing = true;
               const f = 1 - t / 0.65;
               rec.material.emissive.set(motion.isCrit ? '#ff8a66' : '#ffd2c2');
-              rec.material.emissiveIntensity = rec.baseEmissiveIntensity + f * (motion.isCrit ? 1.45 : 0.95);
+              rec.material.emissiveIntensity = rec.baseEmissiveIntensity + f * (motion.isCrit ? 0.8 : 0.6);
             }
           } else {
             const s = Math.sin(t * Math.PI);

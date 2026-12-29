@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { VisualEffect } from './renderTypes';
 import { addMesh } from './hd2dUtils';
-import { addBlot, addPicture, addStroke, arrowTexture, subdivide } from './inkBrush';
+import { addArrow, addGlow } from './qiFx';
 import { propTexture } from './paintedMap';
 
 export type EffectKind = VisualEffect['kind'];
@@ -30,241 +30,147 @@ export interface ActiveEffect {
   tick: (t: number, now: number) => void;
 }
 
-type Point = [number, number];
-/** `n` points of a curve given by a function of 0..1. */
-const curve = (n: number, f: (u: number) => Point): Point[] => Array.from({ length: n + 1 }, (_, i) => f(i / n));
-const arc = (cx: number, cy: number, r0: number, r1: number, a0: number, a1: number, steps = 28) =>
-  curve(steps, (u) => {
-    const a = a0 + (a1 - a0) * u;
-    const r = r0 + (r1 - r0) * u;
-    return [cx + Math.cos(a) * r, cy + Math.sin(a) * r];
-  });
 /** 0..1 between `a` and `b`, held outside them. */
 const within = (t: number, a: number, b: number) => Math.min(1, Math.max(0, (t - a) / (b - a)));
-const fade = (t: number, from = 0.6) => 1 - within(t, from, 1);
 
-/**
- * Brush-painted effects, drawn on an upright plane round the target's feet. The view shows upright planes and the
- * ground without foreshortening, so what is painted here is what is seen.
- */
-function paintEffect(
-  kind: EffectKind,
-  group: THREE.Group,
-  from: THREE.Vector3,
-  to: THREE.Vector3,
-  flip = false,
-): ((t: number, now: number) => void) | undefined {
-  const baseMirror = from.x > to.x || (Math.abs(from.x - to.x) < 1e-3 && from.z > to.z);
-  const mirrored = flip ? !baseMirror : baseMirror;
+type Part = (t: number) => void;
+
+/** Cuts, rings, sparks and bolts of light at the target's feet (`group`), aimed along the blow. */
+function lightEffect(kind: EffectKind, group: THREE.Group, from: THREE.Vector3, to: THREE.Vector3, flip: boolean): Part[] {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y - (to.z - from.z); // the view shows up and away alike
+  const aim = Math.hypot(dx, dy) > 1e-3 ? Math.atan2(dy, dx) : 0;
+  const turn = (Math.cos(aim) < -0.01 ? 1 : -1) * (flip ? -1 : 1);
+  const parts: Part[] = [];
+
+  /** An arc of `r` swept through the target, growing and turning as it fades. */
+  const arc = (r: number, color: string, gain: number, dir = turn, a = 0, b = 1) => {
+    const g = addGlow(group, 'arc', r * 2, r * 2, color, gain);
+    parts.push((t) => {
+      const k = within(t, a, b);
+      const size = 0.62 + 0.5 * (1 - (1 - k) ** 2);
+      g.mesh.scale.setScalar(size);
+      g.mesh.position.set(Math.cos(aim) * (r * -0.62 + k * 0.2), 0.66 + Math.sin(aim) * (r * -0.62 + k * 0.2), 0);
+      g.mesh.rotation.z = aim + dir * (k * 1.5 - 0.75);
+      g.show(k, 1.25 * (1 - k * k));
+    });
+  };
+  /** A straight cut through the chest at angle `z`. */
+  const cut = (len: number, wide: number, z: number, color: string, gain: number, a = 0, b = 1, y = 0.66) => {
+    const g = addGlow(group, 'blade', len, wide, color, gain);
+    g.mesh.position.y = y;
+    g.mesh.rotation.z = z;
+    parts.push((t) => {
+      const k = within(t, a, b);
+      g.mesh.scale.set(0.6 + 0.5 * Math.sqrt(k), 1 - k, 1);
+      g.show(k, 1.3 * (1 - k));
+    });
+  };
+  const ring = (r: number, color: string, gain: number, a = 0, b = 1, inward = false) => {
+    const g = addGlow(group, 'ring', r * 2, r * 2, color, gain);
+    parts.push((t) => {
+      const k = within(t, a, b);
+      g.mesh.scale.setScalar(inward ? 1 - 0.7 * k : 0.3 + 0.7 * Math.sqrt(k));
+      g.show(k, 1 - k);
+    });
+  };
+  const sparks = (size: number, color: string, gain: number, a = 0, b = 1, rise = false) => {
+    const g = addGlow(group, 'sparks', size, size, color, gain, rise);
+    g.mesh.position.y = 0.7;
+    parts.push((t) => {
+      const k = within(t, a, b);
+      g.show(k, Math.min(1, (1 - k) * 2.2));
+    });
+  };
+  /** Arcs whirling round the target. */
+  const whirl = (n: number, r: number, color: string, gain: number, spins: number) => {
+    for (let i = 0; i < n; i++) {
+      const g = addGlow(group, 'arc', r * 2, r * 2, color, gain);
+      g.mesh.position.y = 0.55;
+      parts.push((t) => {
+        g.mesh.rotation.z = (i / n + t * spins) * Math.PI * 2;
+        g.mesh.scale.setScalar((0.45 + 0.55 * Math.sqrt(t)) * (1 - i * 0.12));
+        g.show(t, Math.min(1, t * 6) * (1 - t * t));
+      });
+    }
+  };
+  const rays = (r: number, color: string, gain: number, strength: number, a = 0, b = 1) => {
+    const g = addGlow(group, 'rays', r * 2, r * 2, color, gain);
+    g.mesh.position.y = 0.66;
+    parts.push((t) => {
+      const k = within(t, a, b);
+      g.mesh.scale.setScalar(0.5 + 0.5 * Math.sqrt(k));
+      g.show(k, strength * (1 - k));
+    });
+  };
+
   switch (kind) {
-    case 'slash': {
-      // Crisp calligraphy arc slicing cleanly across shoulder-to-hip, with a trailing hairline
-      const cut = addStroke(group, arc(-0.72, 0.22, 1.16, 1.06, 1.42, -0.14), 0.44, '#fbf4e2');
-      const hair = addStroke(group, arc(-0.7, 0.24, 1.3, 1.18, 1.46, -0.1, 22), 0.12, '#efe5cb', '#2b2420', 58);
-      const flecks = addBlot(group, 0.78, '#2b2420');
-      flecks.position.set(0.12, 0.62, 0);
-      group.scale.x = mirrored ? -1 : 1;
-      return (t) => {
-        cut.draw(within(t, 0.36, 0.94), within(t, 0, 0.4), fade(t, 0.58));
-        hair.draw(within(t, 0.42, 0.96), within(t, 0.05, 0.45), fade(t, 0.55) * 0.75);
-        flecks.scale.setScalar(0.35 + within(t, 0.24, 0.78) * 0.85);
-        flecks.material.opacity = t < 0.24 ? 0 : fade(t, 0.45) * 0.78;
-      };
-    }
-    case 'crit_slash': {
-      // Dramatic crossed calligraphy strikes: golden-ivory primary sweep + vermilion counter-cut + ink burst
-      const mainCut = addStroke(group, arc(-0.74, 0.2, 1.32, 1.2, 1.48, -0.18), 0.54, '#fff6d6', '#241a16', 62);
-      const crossCut = addStroke(
-        group,
-        arc(0.74, 0.22, 1.24, 1.14, Math.PI - 1.42, Math.PI + 0.16),
-        0.4,
-        '#e8563f',
-        '#241816',
-        64,
-      );
-      const inkBurst = addBlot(group, 1.3, '#241a16', 59);
-      const crimsonBurst = addBlot(group, 0.92, '#c83b2b', 60);
-      inkBurst.position.set(0.02, 0.66, 0);
-      crimsonBurst.position.set(-0.04, 0.68, 0);
-      group.scale.x = mirrored ? -1 : 1;
-      return (t) => {
-        mainCut.draw(within(t, 0.36, 0.92), within(t, 0, 0.34), fade(t, 0.6));
-        crossCut.draw(within(t, 0.48, 0.98), within(t, 0.12, 0.46), fade(t, 0.65));
-        const b = within(t, 0.14, 0.68);
-        inkBurst.scale.setScalar(0.35 + b * 1.05);
-        inkBurst.material.opacity = t < 0.14 ? 0 : fade(t, 0.46) * 0.82;
-        crimsonBurst.scale.setScalar(0.3 + within(t, 0.2, 0.72) * 0.95);
-        crimsonBurst.material.opacity = t < 0.2 ? 0 : fade(t, 0.48) * 0.72;
-      };
-    }
-    case 'thrust': {
-      // Directional piercing spear lance oriented along the screen-space attack vector
-      const spear = new THREE.Group();
-      spear.position.set(0, 0.64, 0);
-      const dx = to.x - from.x;
-      const dy = to.y - from.y - (to.z - from.z);
-      spear.rotation.z = Math.hypot(dx, dy) > 1e-3 ? Math.atan2(dy, dx) : mirrored ? Math.PI : 0;
-      group.add(spear);
-
-      const lance = addStroke(spear, subdivide([[-1.2, 0], [0.85, 0]], 12), 0.34, '#f8f2e0', '#2b2420', 61);
-      const wakeTop = addStroke(spear, subdivide([[-1.0, 0.26], [0.5, 0.09]], 8), 0.1, '#dce7ea', '#43525d', 59);
-      const wakeBot = addStroke(spear, subdivide([[-1.0, -0.26], [0.5, -0.09]], 8), 0.1, '#dce7ea', '#43525d', 59);
-      const impact = addBlot(spear, 0.72, '#2b2420', 60);
-      impact.position.set(0.32, 0, 0);
-      return (t) => {
-        lance.draw(within(t, 0.34, 0.88), within(t, 0, 0.34), fade(t, 0.56));
-        const wakeAlpha = fade(t, 0.5) * 0.78;
-        wakeTop.draw(within(t, 0.38, 0.9), within(t, 0.04, 0.4), wakeAlpha);
-        wakeBot.draw(within(t, 0.38, 0.9), within(t, 0.04, 0.4), wakeAlpha);
-        impact.scale.setScalar(0.3 + within(t, 0.22, 0.75) * 0.85);
-        impact.material.opacity = t < 0.22 ? 0 : fade(t, 0.44) * 0.8;
-      };
-    }
-    case 'hit_spark': {
-      // Compact calligraphy starburst for arrow & crisp weapon impacts
-      const center = new THREE.Group();
-      center.position.set(0, 0.66, 0);
-      group.add(center);
-      const baseAngle = Math.random() * Math.PI * 2;
-      const ticks = [0, 1, 2].map((i) => {
-        const a = baseAngle + i * ((Math.PI * 2) / 3) + (Math.random() - 0.5) * 0.35;
-        const pts = subdivide(
-          [
-            [Math.cos(a) * 0.08, Math.sin(a) * 0.08],
-            [Math.cos(a) * 0.68, Math.sin(a) * 0.68],
-          ],
-          5,
-        );
-        return addStroke(center, pts, 0.16, '#fff4cf', '#2b2420', 61);
-      });
-      const blot = addBlot(center, 0.66, '#2b2420', 59);
-      return (t) => {
-        const alpha = fade(t, 0.45);
-        ticks.forEach((tk) => tk.draw(within(t, 0.3, 0.95), within(t, 0, 0.38), alpha));
-        blot.scale.setScalar(0.35 + within(t, 0.05, 0.65) * 0.8);
-        blot.material.opacity = fade(t, 0.38) * 0.78;
-      };
-    }
+    case 'slash':
+      arc(1.0, '#9fe6ff', 1.7);
+      cut(1.5, 0.2, aim + turn * 0.75, '#c4f0ff', 1.6, 0.3, 0.9);
+      sparks(1.7, '#ffd76a', 2.2, 0.3);
+      break;
+    case 'crit_slash':
+      arc(1.2, '#ffd76a', 2.2);
+      arc(1.05, '#ff3a5e', 2, -turn, 0.14);
+      cut(2.2, 0.26, aim + 0.8, '#ffe6a8', 2.2, 0.28, 0.9);
+      cut(2.2, 0.26, aim - 0.8, '#ff8aa8', 2, 0.34, 1);
+      rays(1.05, '#ffd76a', 2, 0.4, 0.26, 0.7);
+      ring(1.15, '#ffb84a', 1.8, 0.28);
+      sparks(2.5, '#ffd76a', 2.4, 0.28);
+      break;
+    case 'thrust':
+      cut(2.1, 0.3, aim, '#9fe6ff', 1.9, 0, 0.75);
+      cut(0.95, 0.16, aim + 1.1, '#dff6ff', 1.6, 0.28, 0.85);
+      cut(0.95, 0.16, aim - 1.1, '#dff6ff', 1.6, 0.28, 0.85);
+      sparks(1.7, '#ffd76a', 2.2, 0.28);
+      break;
+    case 'hit_spark':
+      cut(1.2, 0.18, aim + 0.9, '#fff0c4', 1.7, 0, 0.8);
+      cut(0.9, 0.14, aim - 0.7, '#fff0c4', 1.7, 0.05, 0.8);
+      sparks(1.6, '#ffd76a', 2.2);
+      break;
     case 'thunder': {
-      const jag: Point[] = subdivide(
-        [
-          [0.35, 4.6],
-          [-0.1, 3.7],
-          [0.28, 3.2],
-          [-0.3, 2.2],
-          [0.16, 1.75],
-          [-0.12, 0.95],
-          [0.1, 0.7],
-          [0, 0.1],
-        ],
-        3,
-      );
-      const branch = subdivide(
-        [
-          [-0.3, 2.2],
-          [-0.62, 1.85],
-          [-0.5, 1.6],
-          [-0.95, 1.15],
-        ],
-        2,
-      );
-      const bolt = addStroke(group, jag, 0.4, '#f4faff', '#34506e');
-      const fork = addStroke(group, branch, 0.2, '#e3f1ff', '#34506e');
-      const mark = addBlot(group, 1.5, '#34506e');
-      mark.position.y = 0.15;
-      return (t) => {
-        const flash = t > 0.3 && t < 0.42 ? 0.22 : fade(t, 0.55);
-        bolt.draw(0, within(t, 0, 0.18), flash);
-        fork.draw(0, within(t, 0.1, 0.25), flash);
-        mark.scale.setScalar(0.3 + within(t, 0.12, 0.5) * 0.85);
-        mark.material.opacity = t < 0.12 ? 0 : fade(t, 0.5) * 0.8;
-      };
+      const g = addGlow(group, 'bolt', 1.9, 6, '#b98bff', 1.8);
+      g.mesh.position.y = 3;
+      parts.push((t) => g.show(within(t, -0.01, 0.85), 1 - within(t, 0, 0.85) ** 2));
+      ring(1.2, '#b98bff', 1.8, 0.08);
+      sparks(2.3, '#c9a6ff', 2.4, 0.08);
+      break;
     }
-    case 'water': {
-      const waves = [
-        addStroke(group, arc(0.1, 0.52, 0.88, 0.12, 3.5, -2.6), 0.38, '#e9f4f4', '#2c5f80'),
-        addStroke(group, arc(-0.34, 0.26, 0.64, 0.1, 3.4, -2.4), 0.28, '#8fc0cf', '#2c5f80'),
-      ];
-      const spray = addBlot(group, 1.5, '#eaf5f5');
-      spray.position.set(0.1, 0.78, 0);
-      return (t) => {
-        waves.forEach((w, i) => w.draw(within(t, 0.6, 1.2), within(t, i * 0.1, 0.55 + i * 0.1), fade(t, 0.65)));
-        spray.position.y = 0.62 + t * 0.36;
-        spray.scale.setScalar(0.4 + t * 0.85);
-        spray.material.opacity = t < 0.22 ? 0 : fade(t, 0.5) * 0.8;
-      };
-    }
-    case 'wind': {
-      const gusts = [0.2, 0.62, 1.08].map((y, i) => {
-        const curl = arc(0.45 - i * 0.2, y + 0.17, 0.17, 0.05, -Math.PI / 2, Math.PI * 1.2, 18);
-        const run = curve(18, (u) => [-1.15 + u * (1.6 - i * 0.2), y + Math.sin(u * Math.PI) * 0.12 * (1 - u)] as Point);
-        return addStroke(group, [...run, ...curl.slice(1)], 0.2 - i * 0.02, '#eff6ea', '#5d7d6d');
-      });
-      group.scale.x = mirrored ? -1 : 1;
-      return (t) => gusts.forEach((g, i) => g.draw(within(t, 0.45 + i * 0.05, 1.05), within(t, i * 0.1, 0.5 + i * 0.1), fade(t, 0.75)));
-    }
-    case 'earth': {
-      const drop = addStroke(group, subdivide([[0.12, 2.3], [0, 0.15]], 8), 0.36, '#7a5c3d', '#2b211a', 60);
-      const dust = addBlot(group, 1.75, '#8b6a45');
-      const stones = Array.from({ length: 6 }, (_, i) => {
-        const stone = addBlot(group, 0.34 + (i % 3) * 0.1, i % 2 ? '#4a3a2b' : '#6d5439');
-        const baseRot = stone.rotation.z;
-        return { stone, vx: (i - 2.5) * 0.32, vy: 1.3 + ((i * 7) % 4) * 0.3, baseRot, spin: (i % 2 ? 1 : -1) * (3 + i * 0.6) };
-      });
-      dust.position.y = 0.2;
-      return (t) => {
-        drop.draw(within(t, 0.14, 0.34), within(t, 0, 0.16), fade(t, 0.2) * 0.85);
-        dust.scale.setScalar(0.4 + t * 0.92);
-        dust.material.opacity = fade(t, 0.35) * 0.8;
-        for (const { stone, vx, vy, baseRot, spin } of stones) {
-          stone.position.set(vx * t * 1.6, 0.15 + vy * t * 2 - 2.6 * t * t, 0);
-          stone.rotation.z = baseRot + spin * t;
-          stone.material.opacity = fade(t);
-        }
-      };
-    }
-    case 'debuff': {
-      const smoke = [-0.32, 0.3, 0].map((x, i) => {
-        const puff = addBlot(group, 0.95, i === 1 ? '#6a5480' : '#3b3048');
-        const baseY = 0.35 + i * 0.3;
-        puff.position.set(x, baseY, 0);
-        return { puff, baseY };
-      });
-      const coil = addStroke(group, arc(0, 0.62, 0.66, 0.14, -1.2, 6.6), 0.2, '#9b86b0', '#2f2639');
-      return (t) => {
-        smoke.forEach(({ puff, baseY }, i) => {
-          const rise = within(t, i * 0.1, 1);
-          puff.scale.setScalar(0.4 + rise * 0.9);
-          puff.position.y = baseY + rise * 0.42;
-          puff.material.opacity = within(t, i * 0.1, 0.3 + i * 0.1) * fade(t, 0.55) * 0.6;
-        });
-        coil.draw(within(t, 0.5, 1.1), within(t, 0, 0.55), fade(t, 0.7));
-      };
-    }
+    case 'water':
+      whirl(3, 0.95, '#58b8ff', 1.7, 0.9);
+      ring(1.2, '#7fd4ff', 1.7);
+      sparks(2, '#a8e4ff', 1.9, 0.1);
+      break;
+    case 'wind':
+      whirl(3, 1, '#a8ffd8', 1.5, 1.5);
+      cut(2.2, 0.16, 0.12, '#d8fff0', 1.5, 0.1, 0.8, 0.95);
+      cut(2, 0.14, -0.08, '#d8fff0', 1.5, 0.25, 0.95, 0.4);
+      break;
+    case 'earth':
+      ring(1.3, '#ffae6a', 1.8);
+      ring(0.9, '#ff9a3a', 1.6, 0.18);
+      cut(1.5, 0.3, 1.75, '#ffb27a', 1.8, 0, 0.6, 0.5);
+      cut(1.3, 0.26, 1.2, '#ffb27a', 1.8, 0.08, 0.7, 0.45);
+      sparks(2.5, '#c88a4a', 1.5);
+      break;
+    case 'debuff':
+      ring(0.95, '#b06aff', 1.5, 0, 0.7, true);
+      ring(0.95, '#b06aff', 1.5, 0.3, 1, true);
+      whirl(2, 0.75, '#b46bff', 1.5, -0.7);
+      break;
     case 'heal':
     case 'buff': {
-      // A circle in one breath round the hero, with light strokes rising out of it
-      const [pale, deep] = kind === 'heal' ? ['#d9efd2', '#4f8a62'] : ['#ffe9ae', '#b0792a'];
-      const circle = addStroke(group, arc(0, 0.62, 0.8, 0.74, -2, 3.9), 0.2, pale, deep);
-      const rays = [-0.5, -0.18, 0.2, 0.52].map((x, i) => {
-        const g = new THREE.Group();
-        g.position.x = x;
-        group.add(g);
-        const h = 0.36 + (i % 2) * 0.16;
-        return { g, ray: addStroke(g, curve(6, (u) => [Math.sin(u * 3) * 0.03, u * h] as Point), 0.11, pale, deep), late: ((i * 2) % 3) * 0.1 };
-      });
-      return (t) => {
-        circle.draw(within(t, 0.6, 1.3), within(t, 0, 0.5), fade(t, 0.65));
-        for (const { g, ray, late } of rays) {
-          const u = within(t, 0.1 + late, 0.8 + late);
-          g.position.y = 0.1 + u * 1.1;
-          ray.draw(0, 1, Math.sin(u * Math.PI));
-        }
-      };
+      const color = kind === 'heal' ? '#8ff0c0' : '#ffd76a';
+      ring(1.1, color, 1.8);
+      ring(0.85, color, 1.6, 0.25);
+      rays(1, color, 1.5, 0.55);
+      sparks(1.9, color, 2, 0.05, 1, true);
+      break;
     }
-    default:
-      return undefined;
   }
+  return parts;
 }
 
 /** Builds the meshes for one combat effect. `from` / `to` are tile-top world positions. */
@@ -292,29 +198,25 @@ export function createEffect(
       const flameMat = new THREE.MeshBasicMaterial({ map: propTexture('flame'), transparent: true, depthWrite: false });
       const flame = addMesh(group, new THREE.PlaneGeometry(1.05, 1.6), flameMat, [0, 0.75, 0]);
       flame.renderOrder = 57;
-      const embers = [-0.26, 0.06, 0.28].map((ex, i) => {
-        const spark = addBlot(group, 0.22 + (i % 2) * 0.08, i === 1 ? '#ffdc7a' : '#ff8a3d', 58);
-        return { spark, ex, drift: (i - 1) * 0.22, delay: i * 0.12 };
-      });
+      const embers = addGlow(group, 'sparks', 2, 2, '#ff8a2a', 2.6, true);
+      embers.mesh.position.y = 0.8;
+      const blast = addGlow(group, 'ring', 2.4, 2.4, '#ff9a3a', 1.8);
       setLight('#ff7e30', 3.6, 6.5, 0.9, (t) => (1 - t) * (0.85 + 0.15 * Math.sin(t * 28)));
       tick = (t, now) => {
         const s = 0.6 + Math.min(1, t * 3) * 0.4 + Math.sin(now * 0.03 + x * 2) * 0.05;
         flame.scale.setScalar(s);
         flame.position.y = 0.75 * s;
         flameMat.opacity = Math.min(1, (1 - t) * 3);
-        for (const { spark, ex, drift, delay } of embers) {
-          const u = within(t, delay, 0.95);
-          spark.position.set(ex + drift * u, 0.35 + u * 1.45, 0.02);
-          spark.scale.setScalar(1 - u * 0.5);
-          spark.material.opacity = u > 0 ? Math.sin(u * Math.PI) * 0.85 : 0;
-        }
+        embers.show(t, Math.min(1, (1 - t) * 2));
+        blast.mesh.scale.setScalar(0.3 + 0.7 * Math.sqrt(t));
+        blast.show(t, 1 - t);
       };
       break;
     }
     case 'arrow': {
-      addPicture(group, arrowTexture(), 0.95, 0.18, '#ffffff', 61);
-      // Tapered ink wind-streak anchored at the fletching (u=0 solid -> u=1 dry hairs trailing behind)
-      const trail = addStroke(group, subdivide([[-0.38, 0], [-1.45, 0]], 6), 0.13, '#f7f1e1', '#5a5046', 59);
+      const trail = addGlow(group, 'blade', 1.4, 0.12, '#ffe3a0', 1.5);
+      trail.mesh.position.x = -0.6;
+      addArrow(group);
       const lob = Math.min(0.95, from.distanceTo(to) * 0.1);
       tick = (t) => {
         group.position.lerpVectors(from, to, t);
@@ -322,9 +224,7 @@ export function createEffect(
         // Points where it is flying on screen: a step away from the viewer and a step up look the same
         const rise = to.y - from.y - (to.z - from.z) + Math.cos(t * Math.PI) * Math.PI * lob;
         group.rotation.z = Math.atan2(rise, to.x - from.x);
-        const trailAlpha = Math.sin(Math.min(1, t) * Math.PI) * 0.78;
-        const trailLen = Math.min(within(t, 0, 0.2), 1 - within(t, 0.74, 1));
-        trail.draw(0, trailLen, trailAlpha);
+        trail.show(0.5, 0.75 * Math.min(1, t * 4, (1 - t) * 6));
       };
       break;
     }
@@ -395,7 +295,7 @@ export function createEffect(
       if (kind === 'thunder') {
         setLight('#a8dcff', 7.5, 8.5, 1.3, (t) => (t > 0.3 && t < 0.42 ? 0.18 : 1 - t));
       } else if (kind === 'crit_slash') {
-        setLight('#ffb85c', 5.2, 6.8, 0.9, (t) => Math.max(0, 1 - t * 1.4));
+        setLight('#ffb85c', 1.8, 5, 0.9, (t) => Math.max(0, 1 - t * 1.4));
       } else if (kind === 'hit_spark') {
         setLight('#ffe3a0', 2.4, 4.5, 0.8, (t) => Math.max(0, 1 - t * 1.6));
       } else if (kind === 'water') {
@@ -408,7 +308,8 @@ export function createEffect(
       const picture = new THREE.Group();
       picture.position.set(x, y, z + 0.1);
       group.add(picture);
-      tick = paintEffect(kind, picture, from, to, flip) ?? (() => {});
+      const parts = lightEffect(kind, picture, from, to, flip);
+      tick = (t) => parts.forEach((part) => part(t));
       break;
     }
   }
