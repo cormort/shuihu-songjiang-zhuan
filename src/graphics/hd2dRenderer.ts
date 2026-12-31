@@ -12,7 +12,7 @@ import { releaseHD2DTextures } from './hd2dAssets';
 import { qiWarmUp } from './qiFx';
 import { ActiveEffect, createEffect, EffectKind, updateEffect } from './hd2dEffects';
 import { drawFloatingText, drawUnitHud, ScreenPoint } from './hd2dHud';
-import { Diorama, fadeTree, updateParticles, WEATHER_LOOK } from './hd2dMap';
+import { buildChestSparkles, Diorama, fadeTree, updateParticles, WEATHER_LOOK } from './hd2dMap';
 import { buildPaintedDiorama, propTexture } from './paintedMap';
 import { HD2DPostShader } from './hd2dShaders';
 import { getHD2DUnitTexture, getUnitPlaneSize } from './hd2dUnits';
@@ -133,6 +133,7 @@ export class HD2DBattleRenderer {
   private lastHighlightSignature = '';
   private lastPathSignature = '';
   private lastChestSignature = '';
+  private chestSparkleMat: THREE.ShaderMaterial | null = null;
   private resizeObserver: ResizeObserver;
 
   private onTileClick: (pt: GridPoint, touch: boolean) => void;
@@ -661,10 +662,12 @@ export class HD2DBattleRenderer {
 
     disposeTree(this.chestGroup);
     this.chestGroup.clear();
+    this.chestSparkleMat = null;
     if (chests.length === 0) return;
 
     const hasClosed = chests.some((c) => !c.opened);
     const hasOpened = chests.some((c) => c.opened);
+    const closedPositions: Array<{ x: number; y: number; z: number }> = [];
 
     const bodyGeo = new THREE.BoxGeometry(0.38, 0.19, 0.26);
     const lidGeo = new THREE.BoxGeometry(0.4, 0.1, 0.28);
@@ -717,11 +720,16 @@ export class HD2DBattleRenderer {
       } else {
         addMesh(g, lidGeo, bodyMat, [0, 0.24, 0]);
         addMesh(g, haloGeo!, haloMat!, [0, 0.025, 0]);
+        closedPositions.push({ x: pos.x + 0.26, y: pos.y + 0.02, z: pos.z + 0.06 });
       }
 
       // Offset beside a standing unit's right boot and in front of buildings seated at z - 0.10
       g.position.set(pos.x + 0.26, pos.y + 0.02, pos.z + 0.06);
       this.chestGroup.add(g);
+    }
+
+    if (closedPositions.length > 0) {
+      this.chestSparkleMat = buildChestSparkles(this.chestGroup, closedPositions);
     }
   }
 
@@ -901,6 +909,7 @@ export class HD2DBattleRenderer {
     this.anchors.clear();
     this.fadedMats.clear();
     this.lastChestSignature = '';
+    this.chestSparkleMat = null;
     this.diorama = null;
     this.state = null;
 
@@ -1069,7 +1078,7 @@ export class HD2DBattleRenderer {
     }
 
     this.updateCamera(dt, now);
-    this.animateScenery(this.diorama, now, dt);
+    this.animateScenery(this.diorama, now);
     this.updateCursor(this.state.hoverTile, now);
     this.updateUnits(this.state.units, now);
 
@@ -1112,14 +1121,15 @@ export class HD2DBattleRenderer {
     this.onAfterRender?.();
   }
 
-  private animateScenery(diorama: Diorama, now: number, dt: number) {
+  private animateScenery(diorama: Diorama, now: number) {
     const tSec = now * 0.001;
     this.hd2dPass.uniforms.uTime.value = tSec;
     if (diorama.water) diorama.water.uniforms.uTime.value = tSec;
     for (let i = 0; i < this.escapeBeacons.length; i++) {
       this.escapeBeacons[i].rotation.y = tSec * 1.5;
     }
-    updateParticles(diorama.particles, dt * 60);
+    updateParticles(diorama.particles, tSec);
+    if (this.chestSparkleMat) this.chestSparkleMat.uniforms.uTime.value = tSec;
   }
 
   private updateCursor(tile: GridPoint | null, now: number) {

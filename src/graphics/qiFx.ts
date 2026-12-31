@@ -52,15 +52,49 @@ const makeMaterial = () =>
           q = mix(uColor, vec3(3.0), smoothstep(0.7, 1.3, o));
         } else if (m == 4) {
           o = pow(abs(cos((atan(u.y, u.x) + uK * 0.8) * 6.0)), 14.0) * smoothstep(0.1, 0.4, r) * max(0.0, 1.0 - r) * 1.6 + 0.5 * pow(max(0.0, 1.0 - r), 3.0);
-        } else { // chips thrown out, falling (or drifting up)
-          for (int i = 0; i < 18; i++) {
-            float fi = float(i), a = h(vec2(fi, uSeed)) * 6.2832, v = 0.3 + 0.6 * h(vec2(uSeed, fi)), e = 1.0 - (1.0 - uK) * (1.0 - uK);
-            vec2 c = mix(vec2(cos(a), sin(a)) * v * e - vec2(0.0, uK * uK * 0.4), vec2(cos(a) * v * 0.8, -0.8 + v * 0.4 + uK * (0.6 + v)), uRise);
-            vec2 d = abs(u - c);
-            float s = 0.05 * (0.5 + h(vec2(fi, 7.0))) * (1.0 - uK * 0.8);
-            o = max(o, smoothstep(s * 1.25, s * 0.75, d.x + d.y) + 0.14 * smoothstep(s * 2.6, 0.0, length(d)));
+        } else { // 28 chips/sparks: comet-tailed bursts (uRise<0.5) or twinkling spiraling motes (uRise>=0.5)
+          float edge = smoothstep(1.0, 0.80, max(abs(u.x), abs(u.y)));
+          for (int i = 0; i < 28; i++) {
+            float fi = float(i);
+            float a = h(vec2(fi, uSeed)) * 6.2832;
+            float v = 0.28 + 0.62 * h(vec2(uSeed, fi));
+            float s = 0.036 * (0.55 + 0.85 * h(vec2(fi, 7.0))) * (1.0 - uK * 0.68);
+            if (uRise < 0.5) {
+              float invK = 1.0 - uK;
+              float e = 1.0 - invK * invK;
+              vec2 baseDir = vec2(cos(a), sin(a));
+              vec2 c = baseDir * v * e - vec2(0.0, uK * uK * 0.46);
+              vec2 vel = baseDir * v * 2.0 * invK - vec2(0.0, 0.92 * uK);
+              float spd = length(vel);
+              vec2 dir = vel / max(spd, 0.001);
+              vec2 perp = vec2(-dir.y, dir.x);
+              vec2 p = u - c;
+              float along = dot(p, dir);
+              float across = abs(dot(p, perp));
+              float tailLen = min(0.28, 0.04 + spd * 0.12) * (1.0 - uK * 0.5);
+              float tailT = clamp(-along / max(tailLen, 0.001), 0.0, 1.0);
+              float inTail = step(along, 0.0) * (1.0 - tailT);
+              float tail = inTail * exp(-across / max(s * (0.68 * (1.0 - tailT * 0.65)), 0.004));
+              float d = length(p);
+              float head = exp(-(d * d) / max(s * s * 0.85, 0.00015));
+              float halo = 0.22 * smoothstep(s * 2.8, 0.0, d);
+              o += head * 0.85 + tail * 0.62 + halo;
+            } else {
+              vec2 c = vec2(
+                cos(a) * v * 0.72 + sin(uK * 6.5 + fi * 2.3) * 0.13,
+                -0.82 + v * 0.42 + uK * (0.65 + v * 0.95)
+              );
+              vec2 p = u - c;
+              float d = length(p);
+              float tw = 0.65 + 0.35 * sin(uK * 15.0 + fi * 4.7);
+              float orb = exp(-d / max(s * 0.9, 0.005));
+              float starX = exp(-abs(p.y) / max(s * 0.32, 0.003)) * smoothstep(s * 2.6, 0.0, abs(p.x));
+              float starY = exp(-abs(p.x) / max(s * 0.32, 0.003)) * smoothstep(s * 2.6, 0.0, abs(p.y));
+              o += (orb * 0.75 + max(starX, starY) * 0.55) * tw;
+            }
           }
-          q = mix(uColor, vec3(2.6), 0.35 * smoothstep(0.6, 1.0, o));
+          o = min(o * edge, 1.8);
+          q = mix(uColor, vec3(2.8), smoothstep(0.55, 1.35, o));
         }
         if (o * uAlpha < 0.004) discard;
         gl_FragColor = vec4(q, min(1.0, o * uAlpha));

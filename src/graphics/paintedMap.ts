@@ -935,12 +935,16 @@ export function buildPaintedDiorama(
     addMesh(mapGroup, groundGeo, water, [0, 0.005, 0]).renderOrder = -2;
   }
 
+  const emberSources = scenery
+    .filter((s) => s.art === 'campfire')
+    .map((s) => ({ x: s.x - (mapW - 1) / 2, y: s.y - (mapH - 1) / 2 + 0.1 }));
+
   return {
     tileHeights: grid.map((row) => row.map(() => 0)),
     treeMats,
     fadeableMats,
     spikes,
-    particles: buildParticles(atmosGroup, weather, mapW, mapH),
+    particles: buildParticles(atmosGroup, weather, mapW, mapH, emberSources),
     water,
   };
 }
