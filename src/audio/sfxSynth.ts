@@ -198,11 +198,11 @@ const drum = (o: Tape, sr: number, rng: Rng, at: number, vol: number, freq = 110
   air(o, sr, rng, at, 0.05, 900, 300, vol * 0.5, 0.05);
 };
 
-/** Guzheng notes, one after another. */
-const zheng = (o: Tape, sr: number, rng: Rng, at: number, gap: number, vol: number, notes: number[]) =>
+/** Guzheng notes, one after another, with a warm mournful decay. */
+const zheng = (o: Tape, sr: number, rng: Rng, at: number, gap: number, vol: number, notes: number[], bright = 0.44) =>
   notes.forEach((f, i) => {
-    pluck(o, sr, rng, at + i * gap, f, vol, 0.997, 0.6);
-    pluck(o, sr, rng, at + i * gap, f * 2, vol * 0.25, 0.994, 0.8);
+    pluck(o, sr, rng, at + i * gap, f, vol, 0.9975, bright);
+    pluck(o, sr, rng, at + i * gap, f * 2, vol * 0.18, 0.9945, 0.55);
   });
 
 /** Length in seconds, loudest sample, soft-saturation drive, and how the sound is made. */
@@ -214,7 +214,7 @@ const SOUNDS: Record<SfxName, [number, number, number, (o: Tape, sr: number, rng
     0,
     (o, sr, rng) => {
       strike(o, sr, rng, 0, 720, 0.2, WOOD, 0, 0.0015);
-      zheng(o, sr, rng, 0.01, 0, 0.3, [587.33]);
+      zheng(o, sr, rng, 0.01, 0, 0.3, [440]);
     },
   ],
   cancel: [
@@ -439,15 +439,15 @@ const SOUNDS: Record<SfxName, [number, number, number, (o: Tape, sr: number, rng
       air(o, sr, rng, 0.04, 1.15, 240, 75, 0.78, 0.1, 1.12);
     },
   ],
-  heal: [1.8, 0.36, 0, (o, sr, rng) => zheng(o, sr, rng, 0, 0.1, 0.3, [392, 493.88, 587.33, 783.99])],
+  heal: [1.8, 0.36, 0, (o, sr, rng) => zheng(o, sr, rng, 0, 0.11, 0.3, [293.66, 349.23, 440, 523.25])],
   buff: [
     1.4,
     0.55,
     1.1,
     (o, sr, rng) => {
-      drum(o, sr, rng, 0, 0.42, 120);
-      drum(o, sr, rng, 0.14, 0.55, 120);
-      zheng(o, sr, rng, 0.14, 0.05, 0.26, [293.66, 440, 587.33]);
+      drum(o, sr, rng, 0, 0.42, 112);
+      drum(o, sr, rng, 0.14, 0.55, 112);
+      zheng(o, sr, rng, 0.14, 0.055, 0.26, [220, 293.66, 349.23, 440]);
     },
   ],
   /** Eerie descending muted plucks + hollow downward whisper for confusion / armor break. */
@@ -476,8 +476,8 @@ const SOUNDS: Record<SfxName, [number, number, number, (o: Tape, sr: number, rng
     0.4,
     0,
     (o, sr, rng) => {
-      zheng(o, sr, rng, 0, 0.075, 0.27, [293.66, 329.63, 392, 440, 493.88, 587.33, 783.99]);
-      strike(o, sr, rng, 0.5, 1175, 0.07, BRONZE, 0, 0.004, 0.35);
+      zheng(o, sr, rng, 0, 0.085, 0.27, [220, 261.63, 293.66, 329.63, 392, 440, 523.25]);
+      strike(o, sr, rng, 0.54, 880, 0.075, BRONZE, 0, 0.004, 0.35);
     },
   ],
   duel_gong: [
@@ -491,13 +491,13 @@ const SOUNDS: Record<SfxName, [number, number, number, (o: Tape, sr: number, rng
     },
   ],
   victory: [
-    3.4,
+    3.6,
     0.6,
     1.1,
     (o, sr, rng) => {
-      [0, 0.16, 0.32, 0.42, 0.52].forEach((t, i) => drum(o, sr, rng, t, 0.35 + i * 0.05, 115));
-      strike(o, sr, rng, 0.7, 220, 0.24, BRONZE, 0, 0.008, 0.3);
-      zheng(o, sr, rng, 0.7, 0.11, 0.3, [293.66, 392, 440, 587.33, 783.99, 880]);
+      [0, 0.18, 0.36, 0.48, 0.6].forEach((t, i) => drum(o, sr, rng, t, 0.35 + i * 0.05, 108));
+      strike(o, sr, rng, 0.78, 174.61, 0.24, BRONZE, 0, 0.008, 0.3);
+      zheng(o, sr, rng, 0.78, 0.135, 0.3, [220, 261.63, 293.66, 329.63, 440, 523.25]);
     },
   ],
 };
@@ -568,6 +568,51 @@ export function renderHall(sampleRate: number): [Tape, Tape] {
       [15, 0.38],
       [29, 0.25],
       [44, -0.17],
+    ]),
+  ];
+}
+
+/** Longer, darker stereo hall impulse response giving background music a distant, sorrowful atmosphere. */
+export function renderMelancholicHall(sampleRate: number): [Tape, Tape] {
+  const len = Math.round(2.1 * sampleRate);
+  const preDelay = Math.round(0.028 * sampleRate);
+  const lp = 1 - Math.exp((-2 * Math.PI * 1700) / sampleRate);
+  const decay = Math.exp(-2.6 / sampleRate);
+
+  const buildChannel = (seed: number, taps: readonly (readonly [number, number])[]): Tape => {
+    const rng = makeRng(seed);
+    const out = new Float32Array(len);
+    for (const [ms, amp] of taps) {
+      const idx = Math.round((ms / 1000) * sampleRate);
+      if (idx < len) out[idx] += amp;
+    }
+    let soft = 0;
+    let env = 1;
+    for (let i = preDelay; i < len; i++) {
+      soft += (noise(rng) - soft) * lp;
+      out[i] += soft * env * 0.38;
+      env *= decay;
+    }
+    const fade = Math.min(len, Math.round(0.25 * sampleRate));
+    for (let i = 0; i < fade; i++) {
+      const w = i / fade;
+      out[len - 1 - i] *= w * w;
+    }
+    return out;
+  };
+
+  return [
+    buildChannel(0x7c31a5, [
+      [28, 0.28],
+      [53, -0.22],
+      [89, 0.17],
+      [134, -0.12],
+    ]),
+    buildChannel(0x2f89e1, [
+      [33, 0.26],
+      [64, 0.2],
+      [97, -0.16],
+      [148, 0.11],
     ]),
   ];
 }

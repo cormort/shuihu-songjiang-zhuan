@@ -765,17 +765,18 @@ body {
   cursor: pointer;
 }
 
-/* Floating Action Menu inside map area */
+/* Floating Action Menu inside map area (follows selected unit via transform) */
 .action-menu-box {
   position: absolute;
-  top: 14px;
-  left: 14px;
-  width: 184px;
+  top: 0;
+  left: 0;
+  width: 196px;
   padding: 8px;
   z-index: 20;
   display: flex;
   flex-direction: column;
   gap: 5px;
+  will-change: transform;
 }
 
 .action-menu-title {
@@ -795,6 +796,8 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 6px;
+  white-space: nowrap;
 }
 
 .action-btn.duel-btn {
@@ -1825,8 +1828,6 @@ body {
     padding: 4px;
   }
   .action-menu-box {
-    top: 6px;
-    left: 6px;
     width: min(300px, calc(100% - 12px)) !important; /* the submenus set theirs inline */
     max-height: calc(100% - 12px);
     overflow-y: auto;

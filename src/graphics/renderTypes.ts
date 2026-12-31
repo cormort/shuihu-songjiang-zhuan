@@ -68,4 +68,6 @@ export interface BattleRenderState {
   shownProps?: Set<string>;
   /** Tiles about to be shelled or on a boss flee route. */
   dangerTiles?: Set<string>;
+  /** Treasure chests placed on the map and whether each has been opened. */
+  chests?: Array<{ id: string; x: number; y: number; opened: boolean }>;
 }

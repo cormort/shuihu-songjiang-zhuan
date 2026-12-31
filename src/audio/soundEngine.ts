@@ -1,7 +1,21 @@
-import { renderHall, renderSfx } from './sfxSynth';
+import { renderHall, renderMelancholicHall, renderSfx } from './sfxSynth';
 
 /** Sound effects made by sfxSynth, and recorded music from public/assets/music. */
 export type BgmName = 'camp' | 'battle' | 'final' | 'ending';
+
+/** Per-track melancholic tone shaping: tape-style pitch/tempo drop, darker EQ, and distant hall reverb. */
+const BGM_TONE: Record<BgmName, { rate: number; lowpassHz: number; highShelfDb: number; reverbSend: number; gain: number }> = {
+  camp: { rate: 0.89, lowpassHz: 4200, highShelfDb: -6.5, reverbSend: 0.34, gain: 0.48 },
+  battle: { rate: 0.92, lowpassHz: 5000, highShelfDb: -4.5, reverbSend: 0.26, gain: 0.5 },
+  final: { rate: 0.895, lowpassHz: 4600, highShelfDb: -5.5, reverbSend: 0.32, gain: 0.5 },
+  ending: { rate: 0.93, lowpassHz: 4000, highShelfDb: -5.5, reverbSend: 0.38, gain: 0.5 },
+};
+
+type PitchAudioElement = HTMLAudioElement & {
+  preservesPitch?: boolean;
+  webkitPreservesPitch?: boolean;
+  mozPreservesPitch?: boolean;
+};
 
 export type SfxName =
   | 'cursor'
@@ -54,6 +68,9 @@ class SoundEngine {
   private sfxBus: GainNode | null = null;
   private uiBus: GainNode | null = null;
   private musicBus: GainNode | null = null;
+  private musicShelf: BiquadFilterNode | null = null;
+  private musicLowpass: BiquadFilterNode | null = null;
+  private musicReverbSend: GainNode | null = null;
   private muted = false;
   private bgmEnabled = true;
   private music: HTMLAudioElement | null = null;
@@ -83,7 +100,7 @@ class SoundEngine {
       this.uiBus = this.ctx.createGain();
       this.uiBus.gain.value = 0.85;
       this.musicBus = this.ctx.createGain();
-      this.musicBus.gain.value = 0.5;
+      this.musicBus.gain.value = 0.48;
 
       // Stereo wooden hall convolver: rich send for combat/instruments, subtle send for UI taps
       const hall = this.ctx.createConvolver();
@@ -99,7 +116,36 @@ class SoundEngine {
       this.uiBus.connect(uiEcho).connect(hall);
       hall.connect(comp);
 
+      // Melancholic BGM tone-shaping chain: warm low-mid body, darkened highs, long distant hall reverb
+      const musicWarm = this.ctx.createBiquadFilter();
+      musicWarm.type = 'peaking';
+      musicWarm.frequency.value = 260;
+      musicWarm.Q.value = 0.85;
+      musicWarm.gain.value = 2.2;
+
+      this.musicShelf = this.ctx.createBiquadFilter();
+      this.musicShelf.type = 'highshelf';
+      this.musicShelf.frequency.value = 2200;
+      this.musicShelf.gain.value = -5.5;
+
+      this.musicLowpass = this.ctx.createBiquadFilter();
+      this.musicLowpass.type = 'lowpass';
+      this.musicLowpass.frequency.value = 4400;
+      this.musicLowpass.Q.value = 0.65;
+
+      const musicHall = this.ctx.createConvolver();
+      musicHall.buffer = this.toStereoBuffer(this.ctx, renderMelancholicHall(this.ctx.sampleRate));
+      this.musicReverbSend = this.ctx.createGain();
+      this.musicReverbSend.gain.value = 0.34;
+
+      musicWarm.connect(this.musicShelf);
+      this.musicShelf.connect(this.musicLowpass);
+      this.musicLowpass.connect(this.musicBus);
       this.musicBus.connect(comp);
+      this.musicBus.connect(this.musicReverbSend);
+      this.musicReverbSend.connect(musicHall);
+      musicHall.connect(comp);
+
       comp.connect(this.masterGain);
       this.masterGain.connect(this.ctx.destination);
 
@@ -108,7 +154,10 @@ class SoundEngine {
       this.music.addEventListener('error', () => {
         if (this.music) delete this.music.dataset.piece;
       });
-      this.ctx.createMediaElementSource(this.music).connect(this.musicBus);
+      this.music.addEventListener('loadedmetadata', () => {
+        if (this.bgmMode !== 'none') this.applyMusicTone(this.bgmMode);
+      });
+      this.ctx.createMediaElementSource(this.music).connect(musicWarm);
 
       // Quiet while the player is in another app or tab, and resume AudioContext on return
       document.addEventListener('visibilitychange', () => {
@@ -206,6 +255,34 @@ class SoundEngine {
     return buffer;
   }
 
+  private applyMusicTone(mode: BgmName, fadeIn = false) {
+    const music = this.music;
+    const ctx = this.ctx;
+    if (!music || !ctx) return;
+    const profile = BGM_TONE[mode];
+    const pitchMedia = music as PitchAudioElement;
+    pitchMedia.preservesPitch = false;
+    pitchMedia.webkitPreservesPitch = false;
+    pitchMedia.mozPreservesPitch = false;
+    if (music.playbackRate !== profile.rate) {
+      music.playbackRate = profile.rate;
+    }
+
+    const t = ctx.currentTime;
+    this.musicLowpass?.frequency.setTargetAtTime(profile.lowpassHz, t, 0.12);
+    this.musicShelf?.gain.setTargetAtTime(profile.highShelfDb, t, 0.12);
+    this.musicReverbSend?.gain.setTargetAtTime(profile.reverbSend, t, 0.12);
+    if (this.musicBus) {
+      if (fadeIn) {
+        this.musicBus.gain.cancelScheduledValues(t);
+        this.musicBus.gain.setValueAtTime(0.001, t);
+        this.musicBus.gain.linearRampToValueAtTime(profile.gain, t + 0.55);
+      } else {
+        this.musicBus.gain.setTargetAtTime(profile.gain, t, 0.08);
+      }
+    }
+  }
+
   startBgm(mode: BgmName | 'none') {
     const wasNone = this.bgmMode === 'none';
     this.bgmMode = mode;
@@ -230,17 +307,20 @@ class SoundEngine {
       music.pause();
       return;
     }
-    if (music.dataset.piece !== this.bgmMode) {
+    const pieceChanged = music.dataset.piece !== this.bgmMode;
+    if (pieceChanged) {
       music.dataset.piece = this.bgmMode;
       music.src = `./assets/music/${this.bgmMode}.m4a`;
       music.currentTime = 0;
     }
+    this.applyMusicTone(this.bgmMode, pieceChanged);
     if (music.paused) {
       this.musicPendingPlay = true;
       music
         .play()
         .then(() => {
           this.musicPendingPlay = false;
+          if (this.bgmMode !== 'none') this.applyMusicTone(this.bgmMode);
         })
         .catch(() => {
           // Refused before first user gesture; unlock() will retry on next gesture.

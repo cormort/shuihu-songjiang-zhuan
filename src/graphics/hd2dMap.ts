@@ -15,8 +15,10 @@ export interface Diorama {
   tileHeights: number[][];
   /** Interactive/hidden prop materials per tile, keyed "x,y". */
   spikes: Map<string, THREE.Material[]>;
-  /** Standing foliage/scenery materials per tile, keyed "x,y", faded when a unit stands behind them. */
+  /** Maps each standable unit tile "ux,uy" to standing-prop materials that geometrically occlude a unit there. */
   treeMats: Map<string, THREE.Material[]>;
+  /** All unique standing-prop materials that may fade when occluding units. */
+  fadeableMats: THREE.Material[];
   particles: InstancedParticles;
   water: THREE.ShaderMaterial | null;
 }
@@ -83,22 +85,26 @@ export function addLighting(scene: THREE.Scene, look: WeatherLook, mapW: number,
   scene.add(rim);
 }
 
+/** Makes a single prop material see-through while it would hide a unit, without alphaTest drift or shader churn. */
+export function fadeTree(mat: THREE.Material, faded: boolean) {
+  const opacity = faded ? 0.26 : 1;
+  if (mat.opacity === opacity) return;
+  if (mat.userData.baseAlphaTest === undefined) {
+    mat.userData.baseAlphaTest = mat.alphaTest;
+  }
+  const nextTransparent = faded || mat.userData.softEdges === true;
+  const transparentChanged = mat.transparent !== nextTransparent;
+  mat.transparent = nextTransparent;
+  mat.depthWrite = !faded;
+  mat.alphaTest = (mat.userData.baseAlphaTest as number) * opacity;
+  mat.opacity = opacity;
+  if (transparentChanged) mat.needsUpdate = true;
+}
+
 /** Makes a forest tile's trees see-through while they would hide a unit, without alphaTest drift or shader churn. */
 export function fadeTrees(mats: THREE.Material[], faded: boolean) {
-  const opacity = faded ? 0.35 : 1;
   for (let i = 0; i < mats.length; i++) {
-    const mat = mats[i];
-    if (mat.opacity === opacity) continue;
-    if (mat.userData.baseAlphaTest === undefined) {
-      mat.userData.baseAlphaTest = mat.alphaTest;
-    }
-    const nextTransparent = faded || mat.userData.softEdges === true;
-    const transparentChanged = mat.transparent !== nextTransparent;
-    mat.transparent = nextTransparent;
-    mat.depthWrite = !faded;
-    mat.alphaTest = (mat.userData.baseAlphaTest as number) * opacity;
-    mat.opacity = opacity;
-    if (transparentChanged) mat.needsUpdate = true;
+    fadeTree(mats[i], faded);
   }
 }
 
