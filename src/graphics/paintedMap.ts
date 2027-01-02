@@ -654,6 +654,12 @@ export function buildPaintedDiorama(
   propTexture('flame', onAssetReady); // preload so first fire effect doesn't flash blank
 
   const treeMats: Diorama['treeMats'] = new Map();
+  const fadeableMats: THREE.Material[] = [];
+  const addOccluder = (key: string, mat: THREE.Material) => {
+    const arr = treeMats.get(key);
+    if (arr) arr.push(mat);
+    else treeMats.set(key, [mat]);
+  };
   const spikes = new Map<string, THREE.Material[]>();
   const addSpikeMat = (key: string, mat: THREE.Material) => {
     const arr = spikes.get(key);
@@ -663,7 +669,7 @@ export function buildPaintedDiorama(
   const blobs: Array<[number, number, number]> = [];
   // Shared unit plane scaled per standing prop to avoid allocating dozens of identical PlaneGeometries
   const unitPlane = new THREE.PlaneGeometry(1, 1);
-  // Shared materials for static non-fading props (crag, reeds, farmhouse, tent, gatehouse)
+  // Shared materials for static non-fading props (e.g., distant mountains/cliffs with no standable tiles behind them)
   const staticPropMats = new Map<Prop, THREE.MeshBasicMaterial>();
   const getStaticPropMat = (name: Prop) => {
     let mat = staticPropMats.get(name);
@@ -682,11 +688,30 @@ export function buildPaintedDiorama(
     return mat;
   };
 
-  /** Stands a picture of the given height on tile position (x, y). */
-  const stand = (name: Prop, x: number, y: number, height: number, mirrored = false, uniqueMat = true) => {
+  /** Stands a picture of the given height on tile position (x, y) and registers tiles it occludes. */
+  const stand = (name: Prop, x: number, y: number, height: number, mirrored = false, forceUnique = false) => {
     const width = height * ASPECT[name];
+    const minUy = Math.max(0, Math.ceil(y - height + 0.12));
+    const maxUy = Math.min(mapH - 1, Math.floor(y - 0.01));
+    const halfW = width * 0.5 + 0.38;
+    const minUx = Math.max(0, Math.ceil(x - halfW));
+    const maxUx = Math.min(mapW - 1, Math.floor(x + halfW));
+
+    const occludedKeys: string[] = [];
+    for (let uy = minUy; uy <= maxUy; uy++) {
+      const row = grid[uy];
+      for (let ux = minUx; ux <= maxUx; ux++) {
+        const t = row[ux];
+        if (t !== 'wall' && t !== 'cliff' && t !== 'mountain') {
+          occludedKeys.push(`${ux},${uy}`);
+        }
+      }
+    }
+
     let mat: THREE.MeshBasicMaterial;
-    if (uniqueMat) {
+    if (occludedKeys.length === 0 && !forceUnique) {
+      mat = getStaticPropMat(name);
+    } else {
       mat = new THREE.MeshBasicMaterial({
         map: propTexture(name, onAssetReady),
         alphaTest: 0.1,
@@ -696,9 +721,14 @@ export function buildPaintedDiorama(
       });
       mat.color.copy(tint);
       mat.userData.softEdges = true;
-    } else {
-      mat = getStaticPropMat(name);
+      if (occludedKeys.length > 0) {
+        fadeableMats.push(mat);
+        for (let i = 0; i < occludedKeys.length; i++) {
+          addOccluder(occludedKeys[i], mat);
+        }
+      }
     }
+
     const mesh = addMesh(
       mapGroup,
       unitPlane,
@@ -796,87 +826,82 @@ export function buildPaintedDiorama(
       }
 
       if (placed.length > 0) {
-        treeMats.set(
-          key,
-          placed.map((art) => {
-            if (art === 'marsh') {
-              return stand(
-                art,
-                x + (r - 0.5) * 0.4,
-                y + 0.1 + (r2 - 0.5) * 0.45,
-                SCENERY_HEIGHT.marsh * (0.8 + r * 0.45),
-                r2 > 0.5,
-              );
-            }
-            const mat = stand(
+        for (const art of placed) {
+          if (art === 'marsh') {
+            stand(
               art,
-              art === 'fireboat' ? x + 1.1 : art === 'bellnet' ? x - 0.55 : x,
-              y +
-                (art === 'spikes' || art === 'pit'
-                  ? 0.3
-                  : art === 'temple' || art === 'belltower' || art === 'shipcastle'
-                    ? -0.3
-                    : art === 'manorgate' || art === 'watergate'
-                      ? -0.1
-                      : 0.1),
-              SCENERY_HEIGHT[art],
+              x + (r - 0.5) * 0.4,
+              y + 0.1 + (r2 - 0.5) * 0.45,
+              SCENERY_HEIGHT.marsh * (0.8 + r * 0.45),
+              r2 > 0.5,
             );
-            if (art === 'pit' || art === 'roadblock' || art === 'blaze') blobs.pop();
-            if (art === 'stonegate' || art === 'palacegate') mat.userData.gate = true;
-            if (
-              art === 'spikes' ||
-              art === 'lantern' ||
-              art === 'pit' ||
-              art === 'fireboat' ||
-              art === 'starbanner' ||
-              art === 'roadblock' ||
-              art === 'bellnet' ||
-              art === 'commandflag' ||
-              art === 'blaze' ||
-              art === 'stonegate' ||
-              art === 'palacegate'
-            ) {
-              addSpikeMat(key, mat);
-            }
-            return mat;
-          }),
-        );
+            continue;
+          }
+          const isInteractive =
+            art === 'spikes' ||
+            art === 'lantern' ||
+            art === 'pit' ||
+            art === 'fireboat' ||
+            art === 'starbanner' ||
+            art === 'roadblock' ||
+            art === 'bellnet' ||
+            art === 'commandflag' ||
+            art === 'blaze' ||
+            art === 'stonegate' ||
+            art === 'palacegate';
+          const mat = stand(
+            art,
+            art === 'fireboat' ? x + 1.1 : art === 'bellnet' ? x - 0.55 : x,
+            y +
+              (art === 'spikes' || art === 'pit'
+                ? 0.3
+                : art === 'temple' || art === 'belltower' || art === 'shipcastle'
+                  ? -0.3
+                  : art === 'manorgate' || art === 'watergate'
+                    ? -0.1
+                    : 0.1),
+            SCENERY_HEIGHT[art],
+            false,
+            isInteractive,
+          );
+          if (art === 'pit' || art === 'roadblock' || art === 'blaze') blobs.pop();
+          if (art === 'stonegate' || art === 'palacegate') mat.userData.gate = true;
+          if (isInteractive) {
+            addSpikeMat(key, mat);
+          }
+        }
         continue;
       }
 
       switch (grid[y][x]) {
         case 'forest': {
           if (weather === 'snow') {
-            treeMats.set(key, [
-              stand('snowpine', x + (r > 0.5 ? 0.22 : -0.22), y - 0.22, 1.5 + r2 * 0.3, r2 > 0.5),
-              stand('snowpine', x + (r > 0.5 ? -0.2 : 0.2), y + 0.18, 1.15 + r * 0.25, r2 < 0.4),
-            ]);
+            stand('snowpine', x + (r > 0.5 ? 0.22 : -0.22), y - 0.22, 1.5 + r2 * 0.3, r2 > 0.5);
+            stand('snowpine', x + (r > 0.5 ? -0.2 : 0.2), y + 0.18, 1.15 + r * 0.25, r2 < 0.4);
             break;
           }
           const front: Prop = weather === 'wind' || r > 0.88 ? 'maple' : 'pine1';
-          treeMats.set(key, [
-            stand('pine2', x + (r > 0.5 ? 0.24 : -0.24), y - 0.22, 1.55 + r2 * 0.25, r2 > 0.5),
-            stand(front, x + (r > 0.5 ? -0.16 : 0.16) + (r2 - 0.5) * 0.12, y + 0.18, 1.2 + r * 0.25, r2 < 0.4),
-          ]);
+          stand('pine2', x + (r > 0.5 ? 0.24 : -0.24), y - 0.22, 1.55 + r2 * 0.25, r2 > 0.5);
+          stand(front, x + (r > 0.5 ? -0.16 : 0.16) + (r2 - 0.5) * 0.12, y + 0.18, 1.2 + r * 0.25, r2 < 0.4);
           break;
         }
         case 'mountain':
-          stand('crag', x + (r - 0.5) * 0.16, y + 0.22, 1.0 + r2 * 0.4, r > 0.5, false);
+          stand('crag', x + (r - 0.5) * 0.16, y + 0.22, 1.0 + r2 * 0.4, r > 0.5);
           break;
         case 'cliff': {
           const deep = [1, 2].every((d) => (grid[y - d]?.[x] ?? 'cliff') === 'cliff');
           if (deep && (x + y) % 2) break;
-          stand('crag', x + (r - 0.5) * 0.4, y + 0.4, deep ? 2 + r2 * 0.9 : 1.15 + r2 * 0.3, r > 0.5, false);
+          stand('crag', x + (r - 0.5) * 0.4, y + 0.4, deep ? 2 + r2 * 0.9 : 1.15 + r2 * 0.3, r > 0.5);
           break;
         }
         case 'village':
-          stand('farmhouse', x, y - 0.1, 1.2, false, false);
+          stand('farmhouse', x, y - 0.1, 1.2);
           break;
         case 'fort':
-          stand('tent', x, y - 0.1, 1.3, false, false);
+          stand('tent', x, y - 0.1, 1.3);
           break;
         case 'castle':
-          stand('gatehouse', x, y - 0.1, 1.5, false, false);
+          stand('gatehouse', x, y - 0.1, 1.5);
           break;
         case 'wall':
           buildWall(x, y);
@@ -887,7 +912,7 @@ export function buildPaintedDiorama(
         case 'plain':
           if (weather === 'snow' && r2 < 0.55) break;
           if (isWater(x, y + 1) || isWater(x, y - 1) || isWater(x - 1, y) || isWater(x + 1, y)) {
-            stand('reeds', x + (r - 0.5) * 0.4, y + 0.3, 0.55 + r2 * 0.2, r > 0.5, false);
+            stand('reeds', x + (r - 0.5) * 0.4, y + 0.3, 0.55 + r2 * 0.2, r > 0.5);
           }
           break;
       }
@@ -910,11 +935,16 @@ export function buildPaintedDiorama(
     addMesh(mapGroup, groundGeo, water, [0, 0.005, 0]).renderOrder = -2;
   }
 
+  const emberSources = scenery
+    .filter((s) => s.art === 'campfire')
+    .map((s) => ({ x: s.x - (mapW - 1) / 2, y: s.y - (mapH - 1) / 2 + 0.1 }));
+
   return {
     tileHeights: grid.map((row) => row.map(() => 0)),
     treeMats,
+    fadeableMats,
     spikes,
-    particles: buildParticles(atmosGroup, weather, mapW, mapH),
+    particles: buildParticles(atmosGroup, weather, mapW, mapH, emberSources),
     water,
   };
 }

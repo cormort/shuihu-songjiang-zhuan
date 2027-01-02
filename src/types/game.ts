@@ -522,6 +522,16 @@ export interface StageUnitSpawn {
   accessoryId?: string;
 }
 
+export interface StageChest {
+  id: string;
+  x: number;
+  y: number;
+  gold?: number;
+  equipmentId?: string;
+  consumableId?: string;
+  consumableCount?: number;
+}
+
 export interface StageConfig {
   id: string;
   chapterNumber: number;
@@ -539,6 +549,7 @@ export interface StageConfig {
    */
   mapRows: string[];
   scenery?: Array<{ x: number; y: number; art: SceneryArt }>;
+  chests?: StageChest[];
   victoryCondition: 'defeat_boss' | 'rout_all' | 'boss_or_escape';
   bossHeroId?: string;
   escapeTile?: { x: number; y: number };

@@ -9,6 +9,7 @@ interface MinimapView {
   view: { x: number; y: number; w: number; h: number };
   units: BattleUnit[];
   selectedUid: string | null;
+  chests?: Array<{ id: string; x: number; y: number; opened: boolean }>;
 }
 
 /** A small picture of the whole field with everyone on it; press it to look there. */
@@ -65,11 +66,17 @@ export class Minimap {
     this.lastDrawSig = '';
   }
 
-  draw({ mapW, mapH, view, units, selectedUid }: MinimapView) {
+  draw({ mapW, mapH, view, units, selectedUid, chests }: MinimapView) {
     if (mapW <= 0 || mapH <= 0) return;
 
-    // Skip full 2D redraws when neither the photographed field, camera view, nor unit dots changed
+    // Skip full 2D redraws when neither the photographed field, camera view, chests, nor unit dots changed
     let sig = `${this.fieldVersion}|${selectedUid ?? ''}|${Math.round(view.x * 20)},${Math.round(view.y * 20)},${Math.round(view.w * 20)},${Math.round(view.h * 20)}`;
+    if (chests) {
+      for (let i = 0; i < chests.length; i++) {
+        const c = chests[i];
+        if (!c.opened) sig += `|C:${c.id}`;
+      }
+    }
     for (let i = 0; i < units.length; i++) {
       const u = units[i];
       if (u.alive) sig += `|${u.uid}:${u.x},${u.y},${u.faction}`;
@@ -88,6 +95,26 @@ export class Minimap {
     ctx.clearRect(0, 0, width, height);
     if (this.field.width > 0 && this.field.height > 0) {
       ctx.drawImage(this.field, 0, 0, width, height);
+    }
+    if (chests) {
+      const r = t * 0.42;
+      ctx.fillStyle = '#ffd43b';
+      ctx.strokeStyle = '#1a120c';
+      ctx.lineWidth = 2.5;
+      for (let i = 0; i < chests.length; i++) {
+        const c = chests[i];
+        if (c.opened) continue;
+        const cx = (c.x + 0.5) * t;
+        const cy = (c.y + 0.5) * t;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy - r);
+        ctx.lineTo(cx + r, cy);
+        ctx.lineTo(cx, cy + r);
+        ctx.lineTo(cx - r, cy);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
     }
     for (let i = 0; i < units.length; i++) {
       const u = units[i];

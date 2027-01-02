@@ -18,7 +18,7 @@ export function renderStoryView(
   onComplete: () => void,
   options?: StoryViewOptions,
 ): () => void {
-  soundEngine.startBgm(options?.bgm ?? 'camp');
+  soundEngine.startBgm(options?.bgm ?? 'ending');
 
   let activeLines: StoryLine[] = linesFor(campaign.storyFlags, scene.lines);
   let lineIndex = 0;

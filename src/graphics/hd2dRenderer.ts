@@ -12,7 +12,7 @@ import { releaseHD2DTextures } from './hd2dAssets';
 import { qiWarmUp } from './qiFx';
 import { ActiveEffect, createEffect, EffectKind, updateEffect } from './hd2dEffects';
 import { drawFloatingText, drawUnitHud, ScreenPoint } from './hd2dHud';
-import { Diorama, fadeTrees, updateParticles, WEATHER_LOOK } from './hd2dMap';
+import { buildChestSparkles, Diorama, fadeTree, updateParticles, WEATHER_LOOK } from './hd2dMap';
 import { buildPaintedDiorama, propTexture } from './paintedMap';
 import { HD2DPostShader } from './hd2dShaders';
 import { getHD2DUnitTexture, getUnitPlaneSize } from './hd2dUnits';
@@ -24,8 +24,8 @@ const CAM_SQUASH = Math.SQRT1_2;
 const CAM_OFFSET = 10;
 const WATERLINE = new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.02);
 const GROUND_PLANE = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
-/** Tile size on screen a battle opens with; large maps are then panned rather than shrunk to fit. */
-const DEFAULT_TILE_PX = 96;
+/** Tile size on screen a battle opens with; smaller values show more of the map with smaller units and props. */
+const DEFAULT_TILE_PX = 60;
 /** Target 30 FPS render cadence (32ms threshold aligns cleanly with 60Hz/120Hz rAF ticks without jitter). */
 const MIN_FRAME_INTERVAL_MS = 32;
 
@@ -82,6 +82,7 @@ export class HD2DBattleRenderer {
   private fxGroup = new THREE.Group();
   private atmosGroup = new THREE.Group();
   private cursorGroup = new THREE.Group();
+  private chestGroup = new THREE.Group();
   private escapeBeacons: THREE.Group[] = [];
 
   /** Built once from the first state; a battle never changes its map. */
@@ -105,7 +106,7 @@ export class HD2DBattleRenderer {
   private scratchVec2 = new THREE.Vector2();
   private scratchHit = new THREE.Vector3();
   private anchors = new Map<string, ScreenPoint>();
-  private seeThrough = new Set<string>();
+  private fadedMats = new Set<THREE.Material>();
 
   private targetZoom = 1;
   /** Map point (x, z) in the middle of the view, and where it is easing to. */
@@ -131,11 +132,14 @@ export class HD2DBattleRenderer {
   private shakeStrength = 0;
   private lastHighlightSignature = '';
   private lastPathSignature = '';
+  private lastChestSignature = '';
+  private chestSparkleMat: THREE.ShaderMaterial | null = null;
   private resizeObserver: ResizeObserver;
 
   private onTileClick: (pt: GridPoint, touch: boolean) => void;
   private onTileHover: (pt: GridPoint | null) => void;
   private onRightClick: () => void;
+  private onAfterRender?: () => void;
 
   constructor(
     hostEl: HTMLElement,
@@ -143,12 +147,14 @@ export class HD2DBattleRenderer {
       onTileClick: (pt: GridPoint, touch: boolean) => void;
       onTileHover: (pt: GridPoint | null) => void;
       onRightClick: () => void;
+      onAfterRender?: () => void;
     },
   ) {
     this.hostEl = hostEl;
     this.onTileClick = handlers.onTileClick;
     this.onTileHover = handlers.onTileHover;
     this.onRightClick = handlers.onRightClick;
+    this.onAfterRender = handlers.onAfterRender;
 
     this.hostEl.innerHTML = '';
     this.hostEl.style.position = 'relative';
@@ -195,6 +201,7 @@ export class HD2DBattleRenderer {
       this.mapGroup,
       this.overlayGroup,
       this.pathGroup,
+      this.chestGroup,
       this.unitGroup,
       this.fxGroup,
       this.atmosGroup,
@@ -277,7 +284,7 @@ export class HD2DBattleRenderer {
   }
 
   private setZoom(zoom: number) {
-    this.targetZoom = THREE.MathUtils.clamp(zoom, 1, 2.5);
+    this.targetZoom = THREE.MathUtils.clamp(zoom, 1, 3.5);
   }
 
   attachMinimap(canvas: HTMLCanvasElement) {
@@ -292,7 +299,7 @@ export class HD2DBattleRenderer {
   /** Photographs the empty field for the small map when dirty (asset load, prop change, resize). */
   private photographField() {
     if (!this.minimap || this.mapW <= 0 || this.mapH <= 0) return;
-    const groups = [this.unitGroup, this.overlayGroup, this.pathGroup, this.fxGroup, this.atmosGroup, this.cursorGroup];
+    const groups = [this.unitGroup, this.overlayGroup, this.pathGroup, this.chestGroup, this.fxGroup, this.atmosGroup, this.cursorGroup];
     const zoom = this.camera.zoom;
     for (const g of groups) g.visible = false;
     this.camera.zoom = 1;
@@ -355,6 +362,23 @@ export class HD2DBattleRenderer {
     return {
       clientX: rect.left + (world.x * 0.5 + 0.5) * rect.width,
       clientY: rect.top + (-world.y * 0.5 + 0.5) * rect.height,
+    };
+  }
+
+  /** Unit feet, head, and approximate half-width in CSS pixels relative to the host element. */
+  getUnitScreenBounds(uid: string): { sx: number; sy: number; topY: number; halfW: number } | null {
+    const rec = this.unitRecords.get(uid);
+    const anchor = this.anchors.get(uid);
+    if (!rec || !anchor || this.viewW <= 0 || this.viewH <= 0) return null;
+    const { x, y, z } = rec.group.position;
+    const bodyH = Math.max(1.2, rec.body.position.y * 2);
+    const top = this.toOverlay(this.scratchVec3.set(x, y + bodyH, z));
+    const side = this.toOverlay(this.scratchVec3.set(x + 0.55, y + 0.04, z));
+    return {
+      sx: anchor.sx,
+      sy: anchor.sy,
+      topY: top.sy,
+      halfW: Math.max(18, Math.abs(side.sx - anchor.sx)),
     };
   }
 
@@ -557,6 +581,7 @@ export class HD2DBattleRenderer {
     if (propVisibilityChanged) this.minimapDirty = true;
 
     this.syncHighlights();
+    this.syncChests();
     this.syncPreviewPath();
     this.syncUnits();
   }
@@ -624,6 +649,87 @@ export class HD2DBattleRenderer {
         this.overlayGroup.add(g);
         this.escapeBeacons.push(g);
       }
+    }
+  }
+
+  /** Builds or updates treasure chest meshes in their own group so tile highlight changes never rebuild or leak them. */
+  private syncChests() {
+    if (!this.state) return;
+    const chests = this.state.chests ?? [];
+    const sig = chests.map((c) => `${c.id}:${c.x},${c.y}:${c.opened ? 1 : 0}`).join(' ');
+    if (sig === this.lastChestSignature) return;
+    this.lastChestSignature = sig;
+
+    disposeTree(this.chestGroup);
+    this.chestGroup.clear();
+    this.chestSparkleMat = null;
+    if (chests.length === 0) return;
+
+    const hasClosed = chests.some((c) => !c.opened);
+    const hasOpened = chests.some((c) => c.opened);
+    const closedPositions: Array<{ x: number; y: number; z: number }> = [];
+
+    const bodyGeo = new THREE.BoxGeometry(0.38, 0.19, 0.26);
+    const lidGeo = new THREE.BoxGeometry(0.4, 0.1, 0.28);
+    const bandGeo = new THREE.BoxGeometry(0.4, 0.035, 0.28);
+    const claspGeo = new THREE.BoxGeometry(0.07, 0.08, 0.045);
+
+    const haloGeo = hasClosed ? new THREE.RingGeometry(0.24, 0.35, 20).rotateX(-Math.PI / 2) : null;
+    const woodMat = hasClosed
+      ? new THREE.MeshStandardMaterial({ color: '#6b3e1f', roughness: 0.7, metalness: 0.1 })
+      : null;
+    const goldMat = hasClosed
+      ? new THREE.MeshStandardMaterial({
+          color: '#e5b84b',
+          emissive: '#8c6211',
+          emissiveIntensity: 0.45,
+          roughness: 0.35,
+          metalness: 0.75,
+        })
+      : null;
+    const haloMat = hasClosed
+      ? new THREE.MeshBasicMaterial({
+          color: '#ffd43b',
+          transparent: true,
+          opacity: 0.55,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        })
+      : null;
+
+    const woodOpenMat = hasOpened
+      ? new THREE.MeshStandardMaterial({ color: '#472c1a', roughness: 0.85, metalness: 0.05 })
+      : null;
+    const goldDimMat = hasOpened
+      ? new THREE.MeshStandardMaterial({ color: '#7a6230', roughness: 0.65, metalness: 0.35 })
+      : null;
+
+    for (const chest of chests) {
+      const pos = this.gridToWorldInto(chest.x, chest.y, this.scratchVec3);
+      const g = new THREE.Group();
+      const bodyMat = chest.opened ? woodOpenMat! : woodMat!;
+      const trimMat = chest.opened ? goldDimMat! : goldMat!;
+
+      addMesh(g, bodyGeo, bodyMat, [0, 0.095, 0]);
+      addMesh(g, bandGeo, trimMat, [0, 0.18, 0]);
+      addMesh(g, claspGeo, trimMat, [0, 0.17, 0.135]);
+
+      if (chest.opened) {
+        const lid = addMesh(g, lidGeo, bodyMat, [0, 0.255, -0.155]);
+        lid.rotation.x = -Math.PI * 0.58;
+      } else {
+        addMesh(g, lidGeo, bodyMat, [0, 0.24, 0]);
+        addMesh(g, haloGeo!, haloMat!, [0, 0.025, 0]);
+        closedPositions.push({ x: pos.x + 0.26, y: pos.y + 0.02, z: pos.z + 0.06 });
+      }
+
+      // Offset beside a standing unit's right boot and in front of buildings seated at z - 0.10
+      g.position.set(pos.x + 0.26, pos.y + 0.02, pos.z + 0.06);
+      this.chestGroup.add(g);
+    }
+
+    if (closedPositions.length > 0) {
+      this.chestSparkleMat = buildChestSparkles(this.chestGroup, closedPositions);
     }
   }
 
@@ -801,7 +907,9 @@ export class HD2DBattleRenderer {
     this.floatingTexts.length = 0;
     this.escapeBeacons.length = 0;
     this.anchors.clear();
-    this.seeThrough.clear();
+    this.fadedMats.clear();
+    this.lastChestSignature = '';
+    this.chestSparkleMat = null;
     this.diorama = null;
     this.state = null;
 
@@ -970,7 +1078,7 @@ export class HD2DBattleRenderer {
     }
 
     this.updateCamera(dt, now);
-    this.animateScenery(this.diorama, now, dt);
+    this.animateScenery(this.diorama, now);
     this.updateCursor(this.state.hoverTile, now);
     this.updateUnits(this.state.units, now);
 
@@ -1007,18 +1115,21 @@ export class HD2DBattleRenderer {
         },
         units: this.state.units,
         selectedUid: this.state.selectedUnitUid,
+        chests: this.state.chests,
       });
     }
+    this.onAfterRender?.();
   }
 
-  private animateScenery(diorama: Diorama, now: number, dt: number) {
+  private animateScenery(diorama: Diorama, now: number) {
     const tSec = now * 0.001;
     this.hd2dPass.uniforms.uTime.value = tSec;
     if (diorama.water) diorama.water.uniforms.uTime.value = tSec;
     for (let i = 0; i < this.escapeBeacons.length; i++) {
       this.escapeBeacons[i].rotation.y = tSec * 1.5;
     }
-    updateParticles(diorama.particles, dt * 60);
+    updateParticles(diorama.particles, tSec);
+    if (this.chestSparkleMat) this.chestSparkleMat.uniforms.uTime.value = tSec;
   }
 
   private updateCursor(tile: GridPoint | null, now: number) {
@@ -1031,7 +1142,7 @@ export class HD2DBattleRenderer {
   /** Moves and animates unit sprites; populates `this.anchors` with screen positions for HUD bars. */
   private updateUnits(units: BattleUnit[], now: number) {
     this.anchors.clear();
-    this.seeThrough.clear();
+    this.fadedMats.clear();
     const idleFrame: 0 | 1 = Math.floor(now / 360) % 2 === 0 ? 0 : 1;
 
     for (let i = 0; i < units.length; i++) {
@@ -1129,11 +1240,36 @@ export class HD2DBattleRenderer {
       rec.body.rotation.z = tilt;
       rec.group.position.copy(pos);
 
-      // The unit's own tile, and the one between it and the camera
-      const tx = Math.round(pos.x + (this.mapW - 1) / 2);
-      const ty = Math.round(pos.z + (this.mapH - 1) / 2);
-      this.seeThrough.add(`${tx},${ty}`);
-      this.seeThrough.add(`${tx},${ty + 1}`);
+      // Look up standing props that geometrically occlude a unit at this tile (and adjacent tiles mid-step)
+      const treeMats = this.diorama?.treeMats;
+      if (treeMats) {
+        const gx = pos.x + (this.mapW - 1) / 2;
+        const gz = pos.z + (this.mapH - 1) / 2;
+        const tx = Math.round(gx);
+        const ty = Math.round(gz);
+        const primary = treeMats.get(`${tx},${ty}`);
+        if (primary) {
+          for (let m = 0; m < primary.length; m++) this.fadedMats.add(primary[m]);
+        }
+        if (this.movingAnim?.unitUid === unit.uid) {
+          const fx = Math.floor(gx);
+          const fz = Math.floor(gz);
+          if (fx !== tx || fz !== ty) {
+            const lo = treeMats.get(`${fx},${fz}`);
+            if (lo) {
+              for (let m = 0; m < lo.length; m++) this.fadedMats.add(lo[m]);
+            }
+          }
+          const cx = Math.ceil(gx);
+          const cz = Math.ceil(gz);
+          if (cx !== tx || cz !== ty) {
+            const hi = treeMats.get(`${cx},${cz}`);
+            if (hi) {
+              for (let m = 0; m < hi.length; m++) this.fadedMats.add(hi[m]);
+            }
+          }
+        }
+      }
 
       const frame = unit.acted && unit.faction === 'player' ? 0 : idleFrame;
       if (rec.lastFrame !== frame) {
@@ -1149,7 +1285,12 @@ export class HD2DBattleRenderer {
       pos.y += 0.04;
       this.anchors.set(unit.uid, this.toOverlay(pos));
     }
-    this.diorama?.treeMats.forEach((mats, key) => fadeTrees(mats, this.seeThrough.has(key)));
+    const fadeable = this.diorama?.fadeableMats;
+    if (fadeable) {
+      for (let i = 0; i < fadeable.length; i++) {
+        fadeTree(fadeable[i], this.fadedMats.has(fadeable[i]));
+      }
+    }
   }
 
   /** Drives the pre-allocated PointLight pool from the brightest active VFX without reallocating lights. */

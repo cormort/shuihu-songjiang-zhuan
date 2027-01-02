@@ -118,6 +118,7 @@ function lightEffect(kind: EffectKind, group: THREE.Group, from: THREE.Vector3, 
       rays(1.05, '#ffd76a', 2, 0.4, 0.26, 0.7);
       ring(1.15, '#ffb84a', 1.8, 0.28);
       sparks(2.5, '#ffd76a', 2.4, 0.28);
+      sparks(2.2, '#ff6e7a', 2.1, 0.36, 1.0);
       break;
     case 'thrust':
       cut(2.1, 0.3, aim, '#9fe6ff', 1.9, 0, 0.75);
@@ -142,11 +143,13 @@ function lightEffect(kind: EffectKind, group: THREE.Group, from: THREE.Vector3, 
       whirl(3, 0.95, '#58b8ff', 1.7, 0.9);
       ring(1.2, '#7fd4ff', 1.7);
       sparks(2, '#a8e4ff', 1.9, 0.1);
+      sparks(2.1, '#d6f5ff', 1.7, 0.12, 1.0, true);
       break;
     case 'wind':
       whirl(3, 1, '#a8ffd8', 1.5, 1.5);
       cut(2.2, 0.16, 0.12, '#d8fff0', 1.5, 0.1, 0.8, 0.95);
       cut(2, 0.14, -0.08, '#d8fff0', 1.5, 0.25, 0.95, 0.4);
+      sparks(2.2, '#b8ffe4', 1.7, 0.08, 0.95, true);
       break;
     case 'earth':
       ring(1.3, '#ffae6a', 1.8);
@@ -154,11 +157,13 @@ function lightEffect(kind: EffectKind, group: THREE.Group, from: THREE.Vector3, 
       cut(1.5, 0.3, 1.75, '#ffb27a', 1.8, 0, 0.6, 0.5);
       cut(1.3, 0.26, 1.2, '#ffb27a', 1.8, 0.08, 0.7, 0.45);
       sparks(2.5, '#c88a4a', 1.5);
+      sparks(1.8, '#ffbe78', 2.1, 0.04, 0.72);
       break;
     case 'debuff':
       ring(0.95, '#b06aff', 1.5, 0, 0.7, true);
       ring(0.95, '#b06aff', 1.5, 0.3, 1, true);
       whirl(2, 0.75, '#b46bff', 1.5, -0.7);
+      sparks(1.9, '#c785ff', 1.8, 0.08, 1.0, true);
       break;
     case 'heal':
     case 'buff': {
@@ -200,6 +205,8 @@ export function createEffect(
       flame.renderOrder = 57;
       const embers = addGlow(group, 'sparks', 2, 2, '#ff8a2a', 2.6, true);
       embers.mesh.position.y = 0.8;
+      const embersHi = addGlow(group, 'sparks', 1.7, 1.9, '#ffe285', 2.3, true);
+      embersHi.mesh.position.y = 0.95;
       const blast = addGlow(group, 'ring', 2.4, 2.4, '#ff9a3a', 1.8);
       setLight('#ff7e30', 3.6, 6.5, 0.9, (t) => (1 - t) * (0.85 + 0.15 * Math.sin(t * 28)));
       tick = (t, now) => {
@@ -208,6 +215,8 @@ export function createEffect(
         flame.position.y = 0.75 * s;
         flameMat.opacity = Math.min(1, (1 - t) * 3);
         embers.show(t, Math.min(1, (1 - t) * 2));
+        const kh = within(t, 0.12, 1.0);
+        embersHi.show(kh, Math.min(1, (1 - kh) * 2.2));
         blast.mesh.scale.setScalar(0.3 + 0.7 * Math.sqrt(t));
         blast.show(t, 1 - t);
       };
@@ -216,6 +225,8 @@ export function createEffect(
     case 'arrow': {
       const trail = addGlow(group, 'blade', 1.4, 0.12, '#ffe3a0', 1.5);
       trail.mesh.position.x = -0.6;
+      const trailSparks = addGlow(group, 'sparks', 0.85, 0.85, '#fff0c2', 1.5);
+      trailSparks.mesh.position.set(-0.4, 0, 0);
       addArrow(group);
       const lob = Math.min(0.95, from.distanceTo(to) * 0.1);
       tick = (t) => {
@@ -225,6 +236,7 @@ export function createEffect(
         const rise = to.y - from.y - (to.z - from.z) + Math.cos(t * Math.PI) * Math.PI * lob;
         group.rotation.z = Math.atan2(rise, to.x - from.x);
         trail.show(0.5, 0.75 * Math.min(1, t * 4, (1 - t) * 6));
+        trailSparks.show((t * 2.2) % 1, 0.55 * Math.min(1, t * 4, (1 - t) * 5));
       };
       break;
     }
@@ -235,11 +247,18 @@ export function createEffect(
       const blast = addMesh(group, new THREE.PlaneGeometry(0.7, 1.3), blastMat, [0, 0, 0]);
       blast.rotation.z = Math.PI / 2;
       blast.renderOrder = 58;
+      const burst = addGlow(group, 'sparks', 1.9, 1.9, '#ffb44a', 2.5);
+      const shock = addGlow(group, 'ring', 1.3, 1.3, '#ffd27d', 1.8);
+      shock.mesh.rotation.set(0, 0, 0);
+      shock.mesh.position.set(0, 0, 0);
       group.position.copy(pivot);
       light = { color: '#ff9640', intensity: 5.5, distance: 7.5, pos: pivot.clone() };
       tick = (t) => {
         group.scale.setScalar(0.72 + t * 0.95);
         blastMat.opacity = Math.min(1, (1 - t) * 2.5);
+        burst.show(t, Math.min(1, (1 - t) * 2.2));
+        shock.mesh.scale.setScalar(0.35 + 0.75 * Math.sqrt(t));
+        shock.show(t, 1 - t);
       };
       break;
     }
@@ -275,6 +294,8 @@ export function createEffect(
       const trail = addMesh(group, new THREE.PlaneGeometry(0.36, 1.05), trailMat, [-0.44, 0, 0]);
       trail.rotation.z = Math.PI / 2;
       trail.renderOrder = 58;
+      const sparks = addGlow(group, 'sparks', 1.05, 1.05, '#ff9a3c', 2.2);
+      sparks.mesh.position.set(-0.35, 0, 0);
       const ballMat = new THREE.MeshBasicMaterial({ color: '#211c1b', depthTest: false });
       const ball = addMesh(group, new THREE.CircleGeometry(0.16, 20), ballMat, [0, 0, 0.02]);
       ball.renderOrder = 59;
@@ -287,6 +308,7 @@ export function createEffect(
         const dx = to.x - from.x + 0.7;
         const rise = to.y - from.y - 0.8 - (to.z - from.z) + Math.cos(t * Math.PI) * Math.PI * arcH;
         group.rotation.z = Math.atan2(rise, dx);
+        sparks.show((t * 2.5) % 1, 0.9 * (1 - t * 0.4));
         light?.pos.copy(group.position);
       };
       break;

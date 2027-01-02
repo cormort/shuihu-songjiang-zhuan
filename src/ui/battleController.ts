@@ -370,12 +370,23 @@ export function mountBattleScene(
     <div id="battle-overlay-host"></div>
   `;
 
+  const canvasWrap = container.querySelector('#battle-canvas-wrap') as HTMLElement;
   const hd2dHost = container.querySelector('#hd2d-host') as HTMLElement;
   const actionMenuHost = container.querySelector('#action-menu-host') as HTMLElement;
+  actionMenuHost.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    handleCancel();
+  });
+  const cameraBarEl = container.querySelector('.camera-controls-bar') as HTMLElement | null;
   const sidebarHost = container.querySelector('#battle-sidebar') as HTMLElement;
   const overlayHost = container.querySelector('#battle-overlay-host') as HTMLElement;
   const turnHudEl = container.querySelector('#hud-turn') as HTMLElement;
   const btnEndTurn = container.querySelector('#btn-end-turn') as HTMLButtonElement;
+
+  let actionMenuEl: HTMLElement | null = null;
+  let lastMenuX = Number.NaN;
+  let lastMenuY = Number.NaN;
+  let positionActionMenu: (force?: boolean) => void = () => {};
 
   // Mount stable sidebar slots once so hovering tiles never destroys `.battle-log` scroll position
   sidebarHost.innerHTML = `
@@ -397,6 +408,7 @@ export function mountBattleScene(
     onTileClick: (pt, touch) => void handleTileClick(pt, touch),
     onTileHover: (pt) => handleTileHover(pt),
     onRightClick: () => handleCancel(),
+    onAfterRender: () => positionActionMenu(),
   });
   // The browser checks drive the shipped build through this, so it is not limited to development
   (window as unknown as { __hd2dRenderer?: HD2DBattleRenderer }).__hd2dRenderer = renderer;
@@ -425,6 +437,13 @@ export function mountBattleScene(
   let fleeRouteTiles = new Set<string>();
   const hiddenPits = new Set((stage.scenery ?? []).filter((s) => s.art === 'pit').map((s) => `${s.x},${s.y}`));
   const shownProps = new Set<string>();
+  const stageChests = stage.chests ?? [];
+  const openedChests = new Set<string>(
+    stageChests.filter((c) => Boolean(campaign.storyFlags[`chest_${c.id}`])).map((c) => c.id),
+  );
+  const sessionOpenedChests: string[] = [];
+  const getUnopenedChestAt = (x: number, y: number) =>
+    stageChests.find((c) => c.x === x && c.y === y && !openedChests.has(c.id));
   let fleeTile: GridPoint | undefined;
   let fledCount = 0;
   const mood = echoOf(campaign.storyFlags, stage.morale?.moods);
@@ -587,6 +606,7 @@ export function mountBattleScene(
       dangerTiles: combinedDanger,
       actionTiles: stage.triggers.flatMap((t) => ((t.type === 'tile_action' || t.type === 'hero_action') && t.tile && !firedTriggers.has(t.id) && !firedTriggers.has(t.cancelledBy ?? '') && (!t.needs || firedTriggers.has(t.needs)) ? [t.tile] : [])),
       scenery: stage.scenery,
+      chests: stageChests.map((c) => ({ id: c.id, x: c.x, y: c.y, opened: openedChests.has(c.id) })),
     });
   };
 
@@ -1116,6 +1136,9 @@ export function mountBattleScene(
       if (firstClear) {
         campaign.completedStages.push(stage.id);
       }
+      for (const chestId of sessionOpenedChests) {
+        campaign.storyFlags[`chest_${chestId}`] = true;
+      }
       saveCampaign(campaign);
       showResultModal(true, reason, {
         stageGoldEarned,
@@ -1438,7 +1461,93 @@ export function mountBattleScene(
   };
 
   // === Player Input & Action Menu ===
+  positionActionMenu = (force = false) => {
+    const el = actionMenuEl;
+    const unit = selectedUnit;
+    if (!el || !unit) return;
+    if (uiMode !== 'action_menu' && uiMode !== 'choose_strategy' && uiMode !== 'choose_item') return;
+
+    const wrapW = canvasWrap.clientWidth;
+    const wrapH = canvasWrap.clientHeight;
+    if (wrapW <= 0 || wrapH <= 0) return;
+
+    const menuW = el.offsetWidth;
+    const menuH = el.offsetHeight;
+    if (menuW <= 0 || menuH <= 0) return;
+
+    const bounds = renderer.getUnitScreenBounds(unit.uid);
+    let sx: number;
+    let sy: number;
+    let topY: number;
+    let halfW: number;
+    if (bounds) {
+      ({ sx, sy, topY, halfW } = bounds);
+    } else {
+      const tilePt = renderer.getTileScreenCoords(unit.x, unit.y);
+      if (!tilePt) return;
+      const wrapRect = canvasWrap.getBoundingClientRect();
+      sx = tilePt.clientX - wrapRect.left;
+      sy = tilePt.clientY - wrapRect.top;
+      topY = sy - 56;
+      halfW = 24;
+    }
+
+    const pad = 8;
+    const gap = 10;
+    const rightX = sx + halfW + gap;
+    const leftX = sx - halfW - gap - menuW;
+    const rightFits = rightX + menuW <= wrapW - pad;
+    const leftFits = leftX >= pad;
+
+    let x: number;
+    let y: number;
+    let bottomReserve = pad;
+    const getBottomReserve = (posX: number) => {
+      if (cameraBarEl && cameraBarEl.offsetWidth > 0 && posX < cameraBarEl.offsetLeft + cameraBarEl.offsetWidth + pad) {
+        const barReserve = wrapH - cameraBarEl.offsetTop + pad;
+        if (wrapH >= menuH + barReserve + pad) {
+          return barReserve;
+        }
+      }
+      return pad;
+    };
+
+    if (rightFits || leftFits) {
+      x = rightFits ? rightX : leftX;
+      x = Math.max(pad, Math.min(x, Math.max(pad, wrapW - menuW - pad)));
+      bottomReserve = getBottomReserve(x);
+      const unitCenterY = (topY + sy) * 0.5;
+      y = unitCenterY - menuH * 0.5;
+    } else {
+      // Neither side fits (narrow/mobile screens): center horizontally and place below HP bar or above head.
+      x = Math.max(pad, Math.min(sx - menuW * 0.5, Math.max(pad, wrapW - menuW - pad)));
+      bottomReserve = getBottomReserve(x);
+      const belowY = sy + 20;
+      const aboveY = topY - gap - menuH;
+      const belowRoom = wrapH - bottomReserve - belowY;
+      const aboveRoom = topY - gap - pad;
+      if (belowY + menuH <= wrapH - bottomReserve) {
+        y = belowY;
+      } else if (aboveY >= pad) {
+        y = aboveY;
+      } else {
+        y = belowRoom >= aboveRoom ? belowY : aboveY;
+      }
+    }
+    y = Math.max(pad, Math.min(y, Math.max(pad, wrapH - menuH - bottomReserve)));
+
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    if (!force && rx === lastMenuX && ry === lastMenuY) return;
+    lastMenuX = rx;
+    lastMenuY = ry;
+    el.style.transform = `translate3d(${rx}px, ${ry}px, 0)`;
+  };
+
   const clearActionMenu = () => {
+    actionMenuEl = null;
+    lastMenuX = Number.NaN;
+    lastMenuY = Number.NaN;
     actionMenuHost.innerHTML = '';
   };
 
@@ -1456,6 +1565,25 @@ export function mountBattleScene(
     const hasConsumables = CONSUMABLE_LIST.some((c) => (battleConsumables[c.id] ?? 0) > 0);
     const adjTriggers = findAvailableAdjacentTriggers(unit);
     const hostage = hostageBeside(units, unit);
+    const chest = getUnopenedChestAt(unit.x, unit.y);
+    const chestBadge = chest
+      ? chest.equipmentId
+        ? EQUIPMENT_MAP[chest.equipmentId]?.name ?? '裝備'
+        : chest.consumableId
+          ? `${CONSUMABLE_MAP[chest.consumableId]?.name ?? '道具'}×${chest.consumableCount ?? 1}`
+          : `${chest.gold ?? 0} 兩`
+      : '';
+    const chestFullText = chest
+      ? [
+          chest.equipmentId ? EQUIPMENT_MAP[chest.equipmentId]?.name : '',
+          chest.consumableId
+            ? `${CONSUMABLE_MAP[chest.consumableId]?.name ?? ''}×${chest.consumableCount ?? 1}`
+            : '',
+          chest.gold ? `${chest.gold} 兩` : '',
+        ]
+          .filter(Boolean)
+          .join('、')
+      : '';
 
     const triggerButtonsHtml = adjTriggers
       .map((trig, idx) => {
@@ -1485,6 +1613,7 @@ export function mountBattleScene(
     actionMenuHost.innerHTML = `
       <div class="koei-panel action-menu-box">
         <div class="action-menu-title">${unit.name}・行動指令</div>
+        ${chest ? `<button id="act-chest" class="btn action-btn duel-btn" data-tip="取得${chestFullText}，戰勝後入帳；會用掉本回合行動"><span>📦 開啟寶箱</span><span style="font-size:11px">${chestBadge}</span></button>` : ''}
         ${triggerButtonsHtml}
         ${hostage ? `<button id="act-escort" data-tip="把身旁的文官送離戰場，戰勝後加賞；會用掉本回合行動" class="btn action-btn duel-btn"><span>🤝 護送文官離場</span><span>+${stage.hostages!.gold} 兩</span></button>` : ''}
         <button id="act-attack" data-tip="${hasEnemyInRange ? '選擇射程內的敵人進行攻擊' : '射程內沒有敵人'}" class="btn action-btn" ${hasEnemyInRange ? '' : 'disabled'}>
@@ -1507,6 +1636,8 @@ export function mountBattleScene(
         </button>
       </div>
     `;
+    actionMenuEl = actionMenuHost.querySelector('.action-menu-box') as HTMLElement | null;
+    positionActionMenu(true);
 
     const spendTurnOn = async (deed: () => void | Promise<void>) => {
       setUiMode('busy');
@@ -1531,6 +1662,35 @@ export function mountBattleScene(
         if (trig) void spendTurnOn(() => executeTrigger(trig));
       });
     });
+    actionMenuHost.querySelector('#act-chest')?.addEventListener('click', () => chest && void spendTurnOn(() => {
+      openedChests.add(chest.id);
+      sessionOpenedChests.push(chest.id);
+      soundEngine.play('buff');
+      const parts: string[] = [];
+      if (chest.gold) {
+        spoilsGold += chest.gold;
+        parts.push(`${chest.gold} 兩`);
+      }
+      if (chest.equipmentId) {
+        const eq = EQUIPMENT_MAP[chest.equipmentId];
+        if (eq) {
+          spoilsEquipmentIds.push(chest.equipmentId);
+          parts.push(`【${eq.name}】`);
+        }
+      }
+      if (chest.consumableId) {
+        const item = CONSUMABLE_MAP[chest.consumableId];
+        const count = chest.consumableCount ?? 1;
+        if (item) {
+          battleConsumables[chest.consumableId] = (battleConsumables[chest.consumableId] ?? 0) + count;
+          parts.push(`${item.name}×${count}`);
+        }
+      }
+      const rewardText = parts.join('、') || '寶物';
+      renderer.spawnFloatingText(chest.x, chest.y, `獲得 ${rewardText}`, '#ffe066', 1.25);
+      addLog(`📦 ${unit.name}開啟寶箱，獲得 ${rewardText}（戰勝後入帳）！`);
+      awardExpWithLog(unit, 20, 0, 0);
+    }));
     actionMenuHost.querySelector('#act-escort')?.addEventListener('click', () => hostage && void spendTurnOn(() => {
       hostage.alive = false;
       rescued += 1;
@@ -1603,6 +1763,8 @@ export function mountBattleScene(
         <button id="act-back-menu" data-tip="回到行動指令" class="btn action-btn" style="color:#ffb8a8"><span>返回指令</span><span>↩</span></button>
       </div>
     `;
+    actionMenuEl = actionMenuHost.querySelector('.action-menu-box') as HTMLElement | null;
+    positionActionMenu(true);
 
     actionMenuHost.querySelectorAll('.btn-pick-skill').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1649,6 +1811,8 @@ export function mountBattleScene(
         <button id="act-back-menu" data-tip="回到行動指令" class="btn action-btn" style="color:#ffb8a8"><span>返回指令</span><span>↩</span></button>
       </div>
     `;
+    actionMenuEl = actionMenuHost.querySelector('.action-menu-box') as HTMLElement | null;
+    positionActionMenu(true);
     actionMenuHost.querySelectorAll('.btn-use-item').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = (btn as HTMLElement).dataset.item!;
@@ -2245,6 +2409,20 @@ export function mountBattleScene(
     }
 
     const terrainAdapt = focusUnit ? tInfo.adapt[focusUnit.classId] ?? 100 : 100;
+    const hoverChest = stageChests.find((c) => c.x === tilePt.x && c.y === tilePt.y);
+    const chestRowHtml = hoverChest
+      ? openedChests.has(hoverChest.id)
+        ? `<div style="margin-top:4px;font-size:12px;color:#8c7d65">📦 寶箱（已開啟）</div>`
+        : `<div style="margin-top:4px;font-size:12px;color:#ffe066">📦 寶箱：${[
+            hoverChest.equipmentId ? EQUIPMENT_MAP[hoverChest.equipmentId]?.name : '',
+            hoverChest.consumableId
+              ? `${CONSUMABLE_MAP[hoverChest.consumableId]?.name ?? ''}×${hoverChest.consumableCount ?? 1}`
+              : '',
+            hoverChest.gold ? `${hoverChest.gold} 兩` : '',
+          ]
+            .filter(Boolean)
+            .join('、')}</div>`
+      : '';
     sbForecastEl.innerHTML = forecastHtml;
     sbUnitEl.innerHTML = unitCardHtml;
     sbTerrainEl.innerHTML = `
@@ -2257,6 +2435,7 @@ export function mountBattleScene(
           <span>防禦補正：+${tInfo.defBonus}%</span>
           <span>每回合回復：${tInfo.healPercent > 0 ? `+${tInfo.healPercent}% HP` : '無'}</span>
         </div>
+        ${chestRowHtml}
       </div>
     `;
   };
@@ -2305,6 +2484,7 @@ export function mountBattleScene(
         }
         return [];
       });
+    special.push(...stageChests.filter((c) => !openedChests.has(c.id)).map((c) => `走到 (${c.x}, ${c.y}) 可開啟寶箱`));
     const mechanics = Object.entries(mechanicTips).flatMap(([id, text]) => (container.querySelector(`#hud-${id}`) ? [text] : []));
     const section = (title: string, lines: string[]) =>
       lines.length > 0 ? `<h3>${title}</h3><ul>${lines.map((l) => `<li>${l}</li>`).join('')}</ul>` : '';
