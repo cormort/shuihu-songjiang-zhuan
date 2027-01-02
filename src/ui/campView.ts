@@ -162,7 +162,7 @@ export function renderCampView(
               </div>`
             : ''
         }
-        <select class="btn btn-small equip-select" data-slot="${slot}" style="width:100%;text-align:left">
+        <select class="btn btn-small equip-select" data-slot="${slot}" data-tip="選擇要配戴的${label}；選到別人裝備中的會換給此人" style="width:100%;text-align:left">
           <option value="">-- 卸下${label} --</option>
           ${eligible
             .map((item) => {
@@ -222,7 +222,7 @@ export function renderCampView(
                   ? skills
                       .map((sk) => {
                         const unlocked = rh.level >= sk.minLevel;
-                        return `<span style="padding:3px 8px;font-size:12px;border:1px solid ${unlocked ? '#c9a354' : '#4a3d2b'};background:${unlocked ? '#2c2218' : '#1a1510'};color:${unlocked ? '#ffe6a3' : '#7a6f5e'}" title="${sk.description}">${sk.name} (${sk.mpCost}MP${unlocked ? '' : ` Lv.${sk.minLevel}`})</span>`;
+                        return `<span style="padding:3px 8px;font-size:12px;border:1px solid ${unlocked ? '#c9a354' : '#4a3d2b'};background:${unlocked ? '#2c2218' : '#1a1510'};color:${unlocked ? '#ffe6a3' : '#7a6f5e'}" data-tip="${sk.description}">${sk.name} (${sk.mpCost}MP${unlocked ? '' : ` Lv.${sk.minLevel}`})</span>`;
                       })
                       .join('')
                   : '<span style="font-size:12px;color:#8c7c65">專精近戰武藝，無主動策略</span>'
@@ -256,7 +256,7 @@ export function renderCampView(
                   <span style="font-size:12px;color:#7cc4ff">持有：${owned}</span>
                 </div>
                 <div style="font-size:12px;color:#b8a68a;flex:1">${c.description}</div>
-                <button class="btn btn-small btn-buy-consumable" data-id="${c.id}" ${campaign.gold < c.price ? 'disabled' : ''}>
+                <button class="btn btn-small btn-buy-consumable" data-tip="${campaign.gold < c.price ? `軍資不足，還差 ${c.price - campaign.gold} 兩` : `花 ${c.price} 兩買一份，戰場上可從「道具」使用`}" data-id="${c.id}" ${campaign.gold < c.price ? 'disabled' : ''}>
                   購買（${c.price} 兩）
                 </button>
               </div>`;
@@ -284,7 +284,7 @@ export function renderCampView(
                 <span>持有：${ownedCount}</span>
               </div>
               <div style="font-size:12px;color:#b8a68a;flex:1">${eq.description}</div>
-              <button class="btn btn-small btn-buy-equip" data-id="${eq.id}" ${campaign.gold < eq.price ? 'disabled' : ''}>
+              <button class="btn btn-small btn-buy-equip" data-tip="${campaign.gold < eq.price ? `軍資不足，還差 ${eq.price - campaign.gold} 兩` : `花 ${eq.price} 兩買入，再到武將頁配戴`}" data-id="${eq.id}" ${campaign.gold < eq.price ? 'disabled' : ''}>
                 購入軍械
               </button>
             </div>`;
@@ -372,17 +372,17 @@ export function renderCampView(
             <div style="padding:5px 12px;background:#14100c;border:1px solid #b89146;color:#ffd466;font-weight:700">
               軍資：${campaign.gold} 兩
             </div>
-            ${callbacks.onOpenChapters ? `<button id="btn-camp-chapters" class="btn btn-small">章節劇本</button>` : ''}
-            ${callbacks.onOpenCodex ? `<button id="btn-camp-codex" class="btn btn-small">人物圖鑑</button>` : ''}
-            <button id="btn-camp-save" class="btn btn-small">存檔</button>
-            <button id="btn-camp-bgm" class="btn btn-small">${soundEngine.isBgmEnabled() ? '音樂：開' : '音樂：關'}</button>
-            <button id="btn-camp-title" class="btn btn-small">標題</button>
+            ${callbacks.onOpenChapters ? `<button id="btn-camp-chapters" data-tip="任選一回觀看劇情或直接挑戰戰役" class="btn btn-small">章節劇本</button>` : ''}
+            ${callbacks.onOpenCodex ? `<button id="btn-camp-codex" data-tip="查看各路人物的列傳、能力與寶物" class="btn btn-small">人物圖鑑</button>` : ''}
+            <button id="btn-camp-save" data-tip="把目前進度存到這個瀏覽器" class="btn btn-small">存檔</button>
+            <button id="btn-camp-bgm" data-tip="開啟或關閉背景音樂" class="btn btn-small">${soundEngine.isBgmEnabled() ? '音樂：開' : '音樂：關'}</button>
+            <button id="btn-camp-title" data-tip="回到主標題畫面" class="btn btn-small">標題</button>
             ${
               callbacks.onSkipBattleToStory
-                ? `<button id="btn-camp-story-skip" class="btn btn-gold btn-small">以演義劇情推進</button>`
+                ? `<button id="btn-camp-story-skip" data-tip="不打這一戰，改以劇情敘述帶過" class="btn btn-gold btn-small">以演義劇情推進</button>`
                 : ''
             }
-            <button id="btn-launch-battle" class="btn btn-primary" ${deployedIds.size === 0 ? 'disabled' : ''}>列陣出戰！</button>
+            <button id="btn-launch-battle" data-tip="${deployedIds.size === 0 ? '請先從名冊選出出戰的好漢' : `率領已選的 ${deployedIds.size} 名好漢進入戰場`}" class="btn btn-primary" ${deployedIds.size === 0 ? 'disabled' : ''}>列陣出戰！</button>
           </div>
         </div>
 
@@ -402,13 +402,13 @@ export function renderCampView(
                   const isBoss = rh.heroId === stage.bossHeroId;
                   const isDep = deployedIds.has(rh.heroId);
                   return `
-                    <div class="hero-list-row ${rh.heroId === selectedHeroId ? 'selected' : ''}" data-select-hero="${rh.heroId}">
+                    <div class="hero-list-row ${rh.heroId === selectedHeroId ? 'selected' : ''}" data-tip="查看${tpl.name}的能力並更換裝備" data-select-hero="${rh.heroId}">
                       <img class="pixel-img" src="${getHeroPortraitDataUrl(rh.heroId)}" />
                       <div class="hero-row-meta">
                         <div class="hero-row-name">${tpl.name} <span style="font-size:12px;color:#b8a68a">Lv.${rh.level}</span></div>
                         <div class="hero-row-sub">${tpl.nickname}・${cls.name}</div>
                       </div>
-                      <button class="deploy-toggle ${isReq || isBoss ? 'locked' : isDep ? 'active' : ''}" data-toggle-deploy="${rh.heroId}" ${isBoss ? 'disabled' : ''}>
+                      <button class="deploy-toggle ${isReq || isBoss ? 'locked' : isDep ? 'active' : ''}" data-toggle-deploy="${rh.heroId}" data-tip="${isBoss ? '此人是本戰敵將，無法出戰' : isReq ? '本戰必須出戰，不能取消' : isDep ? '已選出戰，點一下改為待命' : `點一下選為出戰（最多 ${stage.maxDeploy} 人）`}" ${isBoss ? 'disabled' : ''}>
                         ${isBoss ? '敵將' : isReq ? '必出' : isDep ? '出戰' : '待命'}
                       </button>
                     </div>`;
@@ -419,9 +419,9 @@ export function renderCampView(
 
           <div class="koei-panel camp-detail-panel">
             <div class="camp-tabs">
-              <button class="btn btn-small ${activeTab === 'hero' ? 'btn-gold' : ''}" data-tab="hero">武將與寶物裝備</button>
-              <button class="btn btn-small ${activeTab === 'shop' ? 'btn-gold' : ''}" data-tab="shop">軍需商店</button>
-              <button class="btn btn-small ${activeTab === 'intel' ? 'btn-gold' : ''}" data-tab="intel">戰場情報與單挑提示</button>
+              <button class="btn btn-small ${activeTab === 'hero' ? 'btn-gold' : ''}" data-tab="hero" data-tip="查看武將能力、策略並更換裝備">武將與寶物裝備</button>
+              <button class="btn btn-small ${activeTab === 'shop' ? 'btn-gold' : ''}" data-tab="shop" data-tip="用軍資購買補給品、武器與甲冑">軍需商店</button>
+              <button class="btn btn-small ${activeTab === 'intel' ? 'btn-gold' : ''}" data-tab="intel" data-tip="查看勝敗條件、敵將與可觸發的單挑">戰場情報與單挑提示</button>
             </div>
             <div class="camp-tab-content">
               ${activeTab === 'hero' ? renderHeroTab() : activeTab === 'shop' ? renderShopTab() : renderIntelTab()}

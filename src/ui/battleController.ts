@@ -63,6 +63,22 @@ type UIMode =
 
 const PIT_DAMAGE = 40;
 
+const AUTO_NEXT_KEY = 'shuihu_auto_next';
+const loadAutoNext = () => {
+  try {
+    return localStorage.getItem(AUTO_NEXT_KEY) !== '0';
+  } catch {
+    return true; // privacy mode
+  }
+};
+const saveAutoNext = (on: boolean) => {
+  try {
+    localStorage.setItem(AUTO_NEXT_KEY, on ? '1' : '0');
+  } catch {
+    // privacy mode: it lasts for this battle only
+  }
+};
+
 export function mountBattleScene(
   container: HTMLElement,
   campaign: CampaignState,
@@ -275,6 +291,9 @@ export function mountBattleScene(
   let selectedUnit: BattleUnit | null = null;
   let originPosBeforeMove: GridPoint | null = null;
   let hoverTile: GridPoint | null = null;
+  let lastSelected: BattleUnit | null = null;
+  let autoNext = loadAutoNext();
+  const autoNextLabel = () => `自動換人：${autoNext ? '開' : '關'}`;
   let reachableMap = new Map<string, { cost: number; parent: GridPoint | null }>();
   let attackTiles = new Set<string>();
   let strategyTiles = new Set<string>();
@@ -294,6 +313,16 @@ export function mountBattleScene(
     renderLogList();
   };
 
+  const mechanicTips = {
+    escape: `敵軍會逃離戰場，逃走超過 ${stage.escapeLimit} 人即告戰敗`,
+    mark: '敵方神射手每回合點名一人，回合結束時放箭；讓他躲到樹林、山地或城牆等掩蔽後即可避開',
+    morale: `擊破敵兵可打擊軍心：低於 ${MORALE_SHAKEN} 敵軍攻擊下降，低於 ${MORALE_BREAKING} 傷兵可能倒戈，降到 ${MORALE_ROUT} 主將敗走`,
+    disguise: `疑心每回合上升，靠近${HERO_MAP[stage.disguise?.watchman ?? '']?.name ?? '敵將'}時升得更快，滿 ${SUSPICION_LIMIT} 臥底便會敗露；臥底出手也會亮明身分`,
+    hostages: '走到被押文官身旁即可護送離場；每救出一人，敵軍主將受到的傷害就提高',
+    array: '太陽、太陰兩處陣眼每 3 回合輪流強化敵軍；先擊敗守陣眼的敵將，主將的護體才會減弱',
+    wind: '風向每 3 回合轉變一次；順風時才適合放火船，逆風會燒到自己',
+  };
+
   // Mount static battle layout shell
   container.innerHTML = `
     <div class="battle-screen">
@@ -302,19 +331,20 @@ export function mountBattleScene(
           <strong style="font-size:16px;color:#f5d888">${stage.name}</strong>
           <span id="hud-turn" class="turn-pill">第 1 / ${stage.turnLimit} 回合・我軍階段</span>
           <span class="weather-pill">天候：${WEATHER_NAMES[weather]}</span>
-          ${stage.escapeLimit !== undefined ? '<span id="hud-escape" class="weather-pill"></span>' : ''}
-          ${stage.sniper ? '<span id="hud-mark" class="weather-pill"></span>' : ''}
-          ${stage.morale ? '<span id="hud-morale" class="weather-pill"></span>' : ''}
-          ${stage.disguise ? '<span id="hud-disguise" class="weather-pill"></span>' : ''}
-          ${stage.hostages ? '<span id="hud-hostages" class="weather-pill"></span>' : ''}
-          ${stage.starArray ? '<span id="hud-array" class="weather-pill"></span>' : ''}
-          ${stage.shiftingWind ? '<span id="hud-wind" class="weather-pill"></span>' : ''}
+          ${stage.escapeLimit !== undefined ? '<span id="hud-escape" class="weather-pill" data-tip="${mechanicTips.escape}"></span>' : ''}
+          ${stage.sniper ? '<span id="hud-mark" class="weather-pill" data-tip="${mechanicTips.mark}"></span>' : ''}
+          ${stage.morale ? '<span id="hud-morale" class="weather-pill" data-tip="${mechanicTips.morale}"></span>' : ''}
+          ${stage.disguise ? '<span id="hud-disguise" class="weather-pill" data-tip="${mechanicTips.disguise}"></span>' : ''}
+          ${stage.hostages ? '<span id="hud-hostages" class="weather-pill" data-tip="${mechanicTips.hostages}"></span>' : ''}
+          ${stage.starArray ? '<span id="hud-array" class="weather-pill" data-tip="${mechanicTips.array}"></span>' : ''}
+          ${stage.shiftingWind ? '<span id="hud-wind" class="weather-pill" data-tip="${mechanicTips.wind}"></span>' : ''}
           <span style="font-size:12.5px;color:#c7b89c">勝利：${stage.victoryText}</span>
         </div>
         <div style="display:flex;gap:8px;align-items:center">
-          <button id="btn-end-turn" class="btn btn-primary btn-small">結束回合</button>
-          <button id="btn-battle-bgm" class="btn btn-small">${soundEngine.isBgmEnabled() ? '音樂：開' : '音樂：關'}</button>
-          <button id="btn-retreat-camp" class="btn btn-small">返回營帳</button>
+          <button id="btn-battle-hint" class="btn btn-gold btn-small" data-tip="查看現在該做什麼、勝敗條件與本戰機關">提示</button>
+          <button id="btn-end-turn" data-tip="結束我軍回合，輪到友軍與敵軍；還沒行動的好漢本回合不再行動" class="btn btn-primary btn-small">結束回合</button>
+          <button id="btn-battle-bgm" data-tip="開啟或關閉背景音樂" class="btn btn-small">${soundEngine.isBgmEnabled() ? '音樂：開' : '音樂：關'}</button>
+          <button id="btn-retreat-camp" data-tip="放棄這一戰回到營帳，戰場上的進度不保留" class="btn btn-small">返回營帳</button>
         </div>
       </div>
 
@@ -324,8 +354,9 @@ export function mountBattleScene(
             <div id="hd2d-host" class="hd2d-host"></div>
             <div id="action-menu-host"></div>
             <div class="koei-panel camera-controls-bar">
-              <button id="btn-cancel" class="btn btn-small">取消</button>
-              <button id="btn-cam-reset" class="btn btn-small">重置縮放</button>
+              <button id="btn-cancel" data-tip="取消目前操作，退回上一步" class="btn btn-small">取消</button>
+              <button id="btn-cam-reset" data-tip="把鏡頭的位置與縮放恢復原狀" class="btn btn-small">重置縮放</button>
+              <button id="btn-auto-next" class="btn btn-small" data-tip="開啟時，一名好漢行動完畢會自動選取下一名">${autoNextLabel()}</button>
               <span style="font-size:11.5px;color:#cbb896;padding:0 4px">拖曳移動・<span class="mouse-hint">滾輪縮放・右鍵取消</span><span class="touch-hint">雙指縮放</span></span>
             </div>
           </div>
@@ -373,7 +404,7 @@ export function mountBattleScene(
   renderer.attachMinimap(container.querySelector('#minimap') as HTMLCanvasElement);
 
   const onBattleKeyDown = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') handleCancel();
+    if (e.key === 'Escape' && !overlayHost.querySelector('dialog')) handleCancel();
   };
   window.addEventListener('keydown', onBattleKeyDown);
 
@@ -665,7 +696,7 @@ export function mountBattleScene(
               <div style="font-size:16px;line-height:1.65">${line.text}</div>
             </div>
             <div style="display:flex;justify-content:flex-end">
-              <button id="btn-duel-next" class="btn btn-primary">${idx + 1 < duel.lines.length ? '交鋒下一招 ▶' : '單挑分勝負！'}</button>
+              <button id="btn-duel-next" data-tip="繼續單挑" class="btn btn-primary">${idx + 1 < duel.lines.length ? '交鋒下一招 ▶' : '單挑分勝負！'}</button>
             </div>
           </div>
         `;
@@ -1125,7 +1156,7 @@ export function mountBattleScene(
             : ''
         }
         <div style="display:flex;justify-content:center;gap:12px;margin-top:6px">
-          <button id="btn-result-confirm" class="btn ${victory ? 'btn-primary' : 'btn-gold'}">
+          <button id="btn-result-confirm" data-tip="${victory ? '儲存戰果，繼續看劇情' : '回營帳調整陣容與裝備後再戰'}" class="btn ${victory ? 'btn-primary' : 'btn-gold'}">
             ${victory ? '進入戰後劇情 ▶' : '返回營帳重整旗鼓'}
           </button>
         </div>
@@ -1444,7 +1475,7 @@ export function mountBattleScene(
             : offer
               ? `可降 ${yielding(offer).length}`
               : '★';
-        return `<button class="btn action-btn duel-btn" data-trigger-idx="${idx}">
+        return `<button class="btn action-btn duel-btn" data-trigger-idx="${idx}" data-tip="${trig.type === 'adjacent_duel' ? '與眼前的對手單挑' : trig.type === 'adjacent_talk' ? '與對方交談，可能改變戰局' : '執行此處的特殊行動'}；會用掉本回合行動">
             <span>${trig.label ?? (trig.type === 'adjacent_duel' ? '⚔ 發動單挑！' : '💬 戰場對話')}</span>
             <span>${badge}</span>
           </button>`;
@@ -1455,21 +1486,24 @@ export function mountBattleScene(
       <div class="koei-panel action-menu-box">
         <div class="action-menu-title">${unit.name}・行動指令</div>
         ${triggerButtonsHtml}
-        ${hostage ? `<button id="act-escort" class="btn action-btn duel-btn"><span>🤝 護送文官離場</span><span>+${stage.hostages!.gold} 兩</span></button>` : ''}
-        <button id="act-attack" class="btn action-btn" ${hasEnemyInRange ? '' : 'disabled'}>
+        ${hostage ? `<button id="act-escort" data-tip="把身旁的文官送離戰場，戰勝後加賞；會用掉本回合行動" class="btn action-btn duel-btn"><span>🤝 護送文官離場</span><span>+${stage.hostages!.gold} 兩</span></button>` : ''}
+        <button id="act-attack" data-tip="${hasEnemyInRange ? '選擇射程內的敵人進行攻擊' : '射程內沒有敵人'}" class="btn action-btn" ${hasEnemyInRange ? '' : 'disabled'}>
           <span>攻擊</span><span style="font-size:11px;color:#b8a68a">${hasEnemyInRange ? '目標在內' : '無敵'}</span>
         </button>
-        <button id="act-strategy" class="btn action-btn" ${learnedSkills.length > 0 ? '' : 'disabled'}>
+        <button id="act-strategy" data-tip="${learnedSkills.length > 0 ? '消耗 MP 施展策略' : '此兵種或等級尚無可用策略'}" class="btn action-btn" ${learnedSkills.length > 0 ? '' : 'disabled'}>
           <span>策略</span><span style="font-size:11px;color:#74c0fc">MP ${unit.mp}</span>
         </button>
-        <button id="act-item" class="btn action-btn" ${hasConsumables ? '' : 'disabled'}>
+        <button id="act-item" data-tip="${hasConsumables ? '對自己使用補給品；會用掉本回合行動' : '沒有可用的補給品'}" class="btn action-btn" ${hasConsumables ? '' : 'disabled'}>
           <span>道具</span><span style="font-size:11px;color:#b8a68a">補給</span>
         </button>
-        <button id="act-wait" class="btn action-btn">
+        <button id="act-wait" data-tip="留在原地，結束這名好漢的行動" class="btn action-btn">
           <span>待機</span><span style="font-size:11px;color:#b8a68a">結束</span>
         </button>
-        <button id="act-undo" class="btn action-btn" style="color:#ffb8a8">
+        <button id="act-undo" data-tip="退回移動前的位置，重新選擇" class="btn action-btn" style="color:#ffb8a8">
           <span>取消／悔棋</span><span style="font-size:11px">右鍵</span>
+        </button>
+        <button id="act-end-turn" data-tip="不再指揮其他好漢，直接結束我軍回合" class="btn btn-primary action-btn">
+          <span>結束回合</span><span style="font-size:11px">全軍</span>
         </button>
       </div>
     `;
@@ -1540,6 +1574,11 @@ export function mountBattleScene(
       }
     });
 
+    actionMenuHost.querySelector('#act-end-turn')?.addEventListener('click', () => {
+      soundEngine.play('select');
+      void endPlayerTurn();
+    });
+
     actionMenuHost.querySelector('#act-undo')?.addEventListener('click', () => {
       handleCancel();
     });
@@ -1555,13 +1594,13 @@ export function mountBattleScene(
         ${skills
           .map(
             (sk) => `
-          <button class="btn action-btn btn-pick-skill" data-skill="${sk.id}" ${unit.mp < sk.mpCost ? 'disabled' : ''} title="${sk.description}">
+          <button class="btn action-btn btn-pick-skill" data-skill="${sk.id}" ${unit.mp < sk.mpCost ? 'disabled' : ''} data-tip="${sk.description}${unit.mp < sk.mpCost ? '（MP 不足）' : ''}">
             <span>${sk.name}</span>
             <span style="font-size:11px;color:#74c0fc">${sk.mpCost} MP</span>
           </button>`,
           )
           .join('')}
-        <button id="act-back-menu" class="btn action-btn" style="color:#ffb8a8"><span>返回指令</span><span>↩</span></button>
+        <button id="act-back-menu" data-tip="回到行動指令" class="btn action-btn" style="color:#ffb8a8"><span>返回指令</span><span>↩</span></button>
       </div>
     `;
 
@@ -1601,13 +1640,13 @@ export function mountBattleScene(
         ${items
           .map(
             (c) => `
-          <button class="btn action-btn btn-use-item" data-item="${c.id}" title="${c.description}">
+          <button class="btn action-btn btn-use-item" data-item="${c.id}" data-tip="${c.description}">
             <span>${c.name}</span>
             <span style="font-size:11px;color:#ffe066">×${battleConsumables[c.id]}</span>
           </button>`,
           )
           .join('')}
-        <button id="act-back-menu" class="btn action-btn" style="color:#ffb8a8"><span>返回指令</span><span>↩</span></button>
+        <button id="act-back-menu" data-tip="回到行動指令" class="btn action-btn" style="color:#ffb8a8"><span>返回指令</span><span>↩</span></button>
       </div>
     `;
     actionMenuHost.querySelectorAll('.btn-use-item').forEach((btn) => {
@@ -1658,6 +1697,27 @@ export function mountBattleScene(
   const canControlUnit = (u: BattleUnit | undefined): u is BattleUnit =>
     Boolean(u && u.alive && u.faction === 'player' && !u.acted && !hasStatus(u, 'confused'));
 
+  const selectUnit = (unit: BattleUnit) => {
+    selectedUnit = unit;
+    lastSelected = unit;
+    originPosBeforeMove = { x: unit.x, y: unit.y };
+    const stats = computeUnitStats(unit, grid[unit.y][unit.x]);
+    reachableMap = computeReachableTiles(unit, stats.move, grid, units);
+    setUiMode('unit_selected');
+    syncCanvasState();
+    renderSidebar();
+  };
+
+  /** With auto-switching on, picks the next hero who can still act, going round from the last one. */
+  const selectNextUnit = () => {
+    if (!autoNext || phase !== 'player' || uiMode !== 'idle') return;
+    const from = lastSelected ? units.indexOf(lastSelected) + 1 : 0;
+    const next = [...units.slice(from), ...units.slice(0, from)].find(canControlUnit);
+    if (!next) return;
+    selectUnit(next);
+    renderer.revealTile(next);
+  };
+
   const handleTileHover = (pt: GridPoint | null) => {
     if (hoverTile?.x === pt?.x && hoverTile?.y === pt?.y) return;
     hoverTile = pt;
@@ -1686,13 +1746,7 @@ export function mountBattleScene(
     if (uiMode === 'idle') {
       if (canControlUnit(clickedUnit)) {
         soundEngine.play('select');
-        selectedUnit = clickedUnit;
-        originPosBeforeMove = { x: clickedUnit.x, y: clickedUnit.y };
-        const stats = computeUnitStats(clickedUnit, grid[clickedUnit.y][clickedUnit.x]);
-        reachableMap = computeReachableTiles(clickedUnit, stats.move, grid, units);
-        setUiMode('unit_selected');
-        syncCanvasState();
-        renderSidebar();
+        selectUnit(clickedUnit);
       } else if (clickedUnit) {
         soundEngine.play('cursor');
         renderSidebar();
@@ -1737,12 +1791,7 @@ export function mountBattleScene(
       // Clicking another unacted, non-confused player unit switches selection immediately
       if (canControlUnit(clickedUnit) && clickedUnit.uid !== selectedUnit.uid) {
         soundEngine.play('select');
-        selectedUnit = clickedUnit;
-        originPosBeforeMove = { x: clickedUnit.x, y: clickedUnit.y };
-        const stats = computeUnitStats(clickedUnit, grid[clickedUnit.y][clickedUnit.x]);
-        reachableMap = computeReachableTiles(clickedUnit, stats.move, grid, units);
-        syncCanvasState();
-        renderSidebar();
+        selectUnit(clickedUnit);
         return;
       }
 
@@ -2048,6 +2097,7 @@ export function mountBattleScene(
     setUiMode('idle');
     syncCanvasState();
     renderSidebar();
+    selectNextUnit();
   };
 
   const checkAutoEndPlayerTurn = () => {
@@ -2055,6 +2105,8 @@ export function mountBattleScene(
     const remaining = units.filter((u) => u.alive && u.faction === 'player' && !u.acted && !hasStatus(u, 'confused'));
     if (remaining.length === 0) {
       scheduleTimer(() => void endPlayerTurn(), 350);
+    } else {
+      scheduleTimer(selectNextUnit, 350);
     }
   };
 
@@ -2216,6 +2268,76 @@ export function mountBattleScene(
     void endPlayerTurn();
   });
 
+  /** What the player can do right now. */
+  const currentStepHint = () => {
+    if (phase !== 'player' || uiMode === 'busy' || uiMode === 'ended') return '目前由系統進行中，請稍候輪到我軍。';
+    const name = selectedUnit?.name ?? '';
+    switch (uiMode) {
+      case 'unit_selected':
+        return `已選取${name}：點選標示的格子移動，點${name}自己則原地行動。`;
+      case 'action_menu':
+        return `從指令選單決定${name}要攻擊、施策、用道具或待機；按「取消」可退回移動前。`;
+      case 'target_attack':
+        return `選擇${name}要攻擊的敵人，側欄會顯示交戰預測。`;
+      case 'choose_strategy':
+        return `選擇${name}要施展的策略。`;
+      case 'target_strategy':
+        return `選擇【${activeSkill?.name}】的施放位置，側欄會顯示策略預測。`;
+      case 'choose_item':
+        return `選擇${name}要使用的道具。`;
+      default:
+        return '點選一名尚未行動的好漢開始指揮，或按「結束回合」。';
+    }
+  };
+
+  const showHint = () => {
+    const waiting = units.filter(canControlUnit).map((u) => u.name);
+    const standing = (heroId?: string) => units.some((u) => u.alive && u.heroId === heroId);
+    const special = stage.triggers
+      .filter((t) => !firedTriggers.has(t.id) && !firedTriggers.has(t.cancelledBy ?? '') && (!t.needs || firedTriggers.has(t.needs)))
+      .flatMap((t) => {
+        if ((t.type === 'adjacent_duel' || t.type === 'adjacent_talk') && standing(t.heroAId) && standing(t.heroBId)) {
+          return [`${HERO_MAP[t.heroAId!].name}靠近${HERO_MAP[t.heroBId!].name}，可${t.type === 'adjacent_duel' ? '發動單挑' : '進行對話'}`];
+        }
+        if (t.type === 'tile_action' && t.tile) {
+          const who = t.byHero ? [t.byHero].flat().map((id) => HERO_MAP[id].name).join('或') : '任一好漢';
+          return [`${who}走到 (${t.tile.x}, ${t.tile.y})，可執行「${t.label ?? '特殊行動'}」`];
+        }
+        return [];
+      });
+    const mechanics = Object.entries(mechanicTips).flatMap(([id, text]) => (container.querySelector(`#hud-${id}`) ? [text] : []));
+    const section = (title: string, lines: string[]) =>
+      lines.length > 0 ? `<h3>${title}</h3><ul>${lines.map((l) => `<li>${l}</li>`).join('')}</ul>` : '';
+
+    const dialog = document.createElement('dialog');
+    dialog.className = 'koei-panel hint-dialog';
+    dialog.innerHTML = `
+      <h2>戰場提示</h2>
+      ${section('現在可以做', [currentStepHint(), ...(phase === 'player' ? [waiting.length > 0 ? `尚可行動：${waiting.join('、')}` : '全員皆已行動'] : [])])}
+      ${section('勝敗條件', [`勝利：${stage.victoryText}`, `敗北：${stage.defeatText}`])}
+      ${section('特殊行動', special)}
+      ${section('本戰機關', mechanics)}
+      <form method="dialog"><button class="btn btn-primary" data-tip="關閉提示，回到戰場">關閉</button></form>
+    `;
+    dialog.addEventListener('close', () => dialog.remove());
+    dialog.addEventListener('click', (e) => e.target === dialog && dialog.close());
+    overlayHost.appendChild(dialog);
+    dialog.showModal();
+  };
+
+  container.querySelector('#btn-battle-hint')?.addEventListener('click', () => {
+    soundEngine.play('select');
+    showHint();
+  });
+
+  container.querySelector('#btn-auto-next')?.addEventListener('click', (e) => {
+    autoNext = !autoNext;
+    saveAutoNext(autoNext);
+    soundEngine.play('cursor');
+    (e.currentTarget as HTMLButtonElement).textContent = autoNextLabel();
+    selectNextUnit();
+  });
+
   container.querySelector('#btn-battle-bgm')?.addEventListener('click', (e) => {
     soundEngine.toggleBgm();
     (e.currentTarget as HTMLButtonElement).textContent = soundEngine.isBgmEnabled()
@@ -2251,6 +2373,7 @@ export function mountBattleScene(
     setUiMode('idle');
     syncCanvasState();
     renderSidebar();
+    selectNextUnit();
   })();
 
   return cleanupBattle;

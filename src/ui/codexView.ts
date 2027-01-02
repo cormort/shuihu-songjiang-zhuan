@@ -84,13 +84,13 @@ export function renderCodexView(
           <div style="font-size:12.5px;color:#b8a68a">共收錄 ${NAMED_HEROES.length} 位水滸核心人物（梁山二十七星宿・朝廷六賊・大遼統帥・江南聖公）</div>
         </div>
         <div style="display:flex;gap:10px;align-items:center">
-          <input id="codex-search" class="codex-search-input" type="text" placeholder="搜尋姓名、綽號、星宿…" />
+          <input id="codex-search" data-tip="輸入姓名、綽號或星宿來篩選人物" class="codex-search-input" type="text" placeholder="搜尋姓名、綽號、星宿…" />
           ${
             callbacks.onOpenChapters
-              ? `<button id="btn-codex-chapters" class="btn btn-gold btn-small">全章節劇本</button>`
+              ? `<button id="btn-codex-chapters" data-tip="任選一回觀看劇情或直接挑戰戰役" class="btn btn-gold btn-small">全章節劇本</button>`
               : ''
           }
-          <button id="btn-codex-back" class="btn btn-small">返回</button>
+          <button id="btn-codex-back" data-tip="回到上一個畫面" class="btn btn-small">返回</button>
         </div>
       </div>
 
@@ -98,7 +98,7 @@ export function renderCodexView(
         ${tabs
           .map(
             (t) => `
-          <button class="btn btn-small ${activeFilter === t.id ? 'btn-gold' : ''}" data-filter="${t.id}">
+          <button class="btn btn-small ${activeFilter === t.id ? 'btn-gold' : ''}" data-filter="${t.id}" data-tip="只列出「${t.label}」的人物，共 ${t.count} 位">
             ${t.label} (${t.count})
           </button>`,
           )
@@ -212,7 +212,7 @@ export function renderCodexView(
               ? skills
                   .map(
                     (sk) =>
-                      `<span class="codex-skill-chip" title="${sk.description}">${sk.name} (${sk.mpCost}MP)</span>`,
+                      `<span class="codex-skill-chip" data-tip="${sk.description}">${sk.name} (${sk.mpCost}MP)</span>`,
                   )
                   .join('')
               : `<span style="font-size:12.5px;color:#9b8b72">專精沙場武藝與單挑破陣</span>`
@@ -257,7 +257,7 @@ export function renderCodexView(
             .map((h) => {
               const fm = FACTION_META[h.factionGroup ?? 'local'];
               return `
-                <button class="codex-hero-card ${h.id === selectedId ? 'selected' : ''}" data-hero-id="${h.id}">
+                <button class="codex-hero-card ${h.id === selectedId ? 'selected' : ''}" data-hero-id="${h.id}" data-tip="查看${h.nickname}・${h.name}的列傳與能力">
                   <img class="pixel-img" loading="lazy" src="${getHeroPortraitDataUrl(h.id)}" alt="${h.name}" />
                   <div class="codex-card-info">
                     <div class="codex-card-name">${h.name}</div>

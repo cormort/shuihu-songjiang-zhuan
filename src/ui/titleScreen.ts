@@ -44,12 +44,12 @@ export function renderTitleScreen(
         </div>
 
         <div class="title-actions" style="flex-wrap:wrap;justify-content:center">
-          <button id="btn-new-game" class="btn btn-primary">新開征程（序章起）</button>
-          <button id="btn-continue-game" class="btn btn-gold" ${canContinue ? '' : 'disabled'}>
+          <button id="btn-new-game" data-tip="從序章重新開始；已有存檔時會覆蓋原進度" class="btn btn-primary">新開征程（序章起）</button>
+          <button id="btn-continue-game" data-tip="${canContinue ? '讀取存檔，從上次的進度繼續' : '還沒有存檔，請先新開征程'}" class="btn btn-gold" ${canContinue ? '' : 'disabled'}>
             ${canContinue ? '繼續征戰（讀檔）' : '尚無存檔'}
           </button>
-          <button id="btn-chapters" class="btn btn-gold">全章節劇本（自由鑑賞）</button>
-          <button id="btn-codex" class="btn">水滸人物圖鑑（${NAMED_HERO_COUNT}位）</button>
+          <button id="btn-chapters" data-tip="任選一回觀看劇情或直接挑戰戰役" class="btn btn-gold">全章節劇本（自由鑑賞）</button>
+          <button id="btn-codex" data-tip="查看各路人物的列傳、能力與寶物" class="btn">水滸人物圖鑑（${NAMED_HERO_COUNT}位）</button>
         </div>
 
         <div class="title-features">

@@ -69,11 +69,11 @@ export function renderStoryView(
                 <div class="alignment-marker" style="left:${Math.max(2, Math.min(98, campaign.alignment))}%"></div>
               </div>
             </div>
-            <button id="btn-story-log" class="btn btn-small">對話紀錄</button>
-            <button id="btn-skip-story" class="btn btn-small">跳過本幕</button>
+            <button id="btn-story-log" data-tip="回顧本幕已經說過的對話" class="btn btn-small">對話紀錄</button>
+            <button id="btn-skip-story" data-tip="略過本幕其餘對話" class="btn btn-small">跳過本幕</button>
             ${
               options?.onExitToMenu
-                ? `<button id="btn-exit-story" class="btn btn-small">章節目錄</button>`
+                ? `<button id="btn-exit-story" data-tip="離開劇情，回到章節目錄" class="btn btn-small">章節目錄</button>`
                 : ''
             }
           </div>
@@ -92,7 +92,7 @@ export function renderStoryView(
                 ${scene.choice.options
                   .map(
                     (opt, idx) => `
-                  <button class="koei-panel choice-card ${opt.alignmentDelta >= 0 ? 'blue' : 'red'}" data-choice-idx="${idx}">
+                  <button class="koei-panel choice-card ${opt.alignmentDelta >= 0 ? 'blue' : 'red'}" data-choice-idx="${idx}" data-tip="此選擇偏向${opt.alignmentDelta >= 0 ? '藍線・忠義招安' : '紅線・聚義造反'}，會影響後續路線">
                     <span class="choice-main">${opt.label}</span>
                     <span class="choice-sub">${opt.sublabel}</span>
                   </button>`,
@@ -109,7 +109,7 @@ export function renderStoryView(
               <div class="koei-panel story-log-card">
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
                   <strong style="color:#f5d888;font-size:16px">本幕對話紀錄</strong>
-                  <button id="btn-close-log" class="btn btn-small">關閉</button>
+                  <button id="btn-close-log" data-tip="關閉紀錄，回到劇情" class="btn btn-small">關閉</button>
                 </div>
                 <div class="story-log-list">
                   ${historyLog

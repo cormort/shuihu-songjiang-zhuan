@@ -24,8 +24,10 @@ import { renderCodexView } from './ui/codexView';
 import { renderChapterSelectView } from './ui/chapterSelectView';
 import { getHeroPortraitDataUrl } from './graphics/pixelArt';
 import { soundEngine } from './audio/soundEngine';
+import { initTooltips } from './ui/tooltip';
 
 const appEl = document.querySelector<HTMLDivElement>('#app')!;
+initTooltips();
 
 let campaign: CampaignState = createInitialCampaign();
 let activeCleanup: (() => void) | null = null;
@@ -306,14 +308,14 @@ function showChapterInterlude(
           }
 
           <div class="title-actions" style="flex-wrap:wrap;justify-content:center">
-            <button id="btn-interlude-next" class="btn btn-primary">${nextLabel}</button>
+            <button id="btn-interlude-next" data-tip="繼續往下一段故事前進" class="btn btn-primary">${nextLabel}</button>
             ${
               linkedStageIdx >= 0
-                ? `<button id="btn-interlude-battle" class="btn btn-gold">挑戰本回 HD-2D 戰棋關卡</button>`
+                ? `<button id="btn-interlude-battle" data-tip="前往營帳整備，親自打這一回的戰役" class="btn btn-gold">挑戰本回 HD-2D 戰棋關卡</button>`
                 : ''
             }
-            <button id="btn-interlude-chapters" class="btn">全章節目錄</button>
-            <button id="btn-interlude-codex" class="btn">查看人物圖鑑</button>
+            <button id="btn-interlude-chapters" data-tip="開啟章節目錄，任選一回重看或重戰" class="btn">全章節目錄</button>
+            <button id="btn-interlude-codex" data-tip="查看各路人物的列傳、能力與寶物" class="btn">查看人物圖鑑</button>
           </div>
         </div>
       </div>
@@ -496,10 +498,10 @@ function showEndingScreen(ending: EndingDef) {
           </div>
 
           <div class="title-actions" style="flex-wrap:wrap;justify-content:center;margin-top:6px">
-            <button id="btn-ending-fork" class="btn btn-primary">重返重陽菊花會（體驗另一路線）</button>
-            <button id="btn-ending-chapters" class="btn btn-gold">全章節劇本與四大結局</button>
-            <button id="btn-ending-codex" class="btn">水滸人物圖鑑</button>
-            <button id="btn-ending-title" class="btn">返回主標題</button>
+            <button id="btn-ending-fork" data-tip="回到第六回的分歧點，改走另一條路線" class="btn btn-primary">重返重陽菊花會（體驗另一路線）</button>
+            <button id="btn-ending-chapters" data-tip="開啟章節目錄與四大結局" class="btn btn-gold">全章節劇本與四大結局</button>
+            <button id="btn-ending-codex" data-tip="查看各路人物的列傳、能力與寶物" class="btn">水滸人物圖鑑</button>
+            <button id="btn-ending-title" data-tip="回到主標題畫面" class="btn">返回主標題</button>
           </div>
         </div>
       </div>

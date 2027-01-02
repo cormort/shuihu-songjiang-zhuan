@@ -59,7 +59,7 @@ export function renderChapterSelectView(
             ${joins
               .map(
                 (h) => `
-              <span class="chapter-hero-tag" title="${h.starTitle}・${h.nickname} ${h.name}">
+              <span class="chapter-hero-tag" data-tip="${h.starTitle}・${h.nickname} ${h.name}">
                 <img class="pixel-img" loading="lazy" src="${getHeroPortraitDataUrl(h.id)}" alt="${h.name}" />
                 ${h.name}
               </span>`,
@@ -70,12 +70,12 @@ export function renderChapterSelectView(
         }
 
         <div class="chapter-actions">
-          <button class="btn btn-gold btn-small" data-play-story="${ch.id}">
+          <button class="btn btn-gold btn-small" data-play-story="${ch.id}" data-tip="從第一幕開始觀看這一回的劇情">
             體驗完整劇情（${ch.scenes.length} 幕）
           </button>
           ${
             ch.linkedStageId
-              ? `<button class="btn btn-primary btn-small" data-play-battle="${ch.linkedStageId}" data-chapter-id="${ch.id}">進入戰棋軍營</button>`
+              ? `<button class="btn btn-primary btn-small" data-play-battle="${ch.linkedStageId}" data-chapter-id="${ch.id}" data-tip="前往營帳整備，挑戰這一回的戰役">進入戰棋軍營</button>`
               : ''
           }
         </div>
@@ -93,7 +93,7 @@ export function renderChapterSelectView(
       <div style="font-size:12.5px;color:#d6c7ad;margin-top:3px">${end.subtitle}</div>
       <div style="font-size:11.5px;color:#a8967c;margin-top:6px">達成條件：${end.conditionText}</div>
       <div style="margin-top:10px">
-        <button class="btn btn-small ${end.route === 'blue' ? 'btn-gold' : 'btn-primary'}" data-play-ending="${end.id}">
+        <button class="btn btn-small ${end.route === 'blue' ? 'btn-gold' : 'btn-primary'}" data-play-ending="${end.id}" data-tip="不需達成條件，直接觀看這個結局">
           直接鑑賞此結局
         </button>
       </div>
@@ -118,8 +118,8 @@ export function renderChapterSelectView(
               <div class="alignment-marker" style="left:${Math.max(2, Math.min(98, campaign.alignment))}%"></div>
             </div>
           </div>
-          <button id="btn-ch-codex" class="btn btn-gold btn-small">水滸人物圖鑑</button>
-          <button id="btn-ch-back" class="btn btn-small">返回標題</button>
+          <button id="btn-ch-codex" data-tip="查看各路人物的列傳、能力與寶物" class="btn btn-gold btn-small">水滸人物圖鑑</button>
+          <button id="btn-ch-back" data-tip="回到主標題畫面" class="btn btn-small">返回標題</button>
         </div>
       </div>
 
